@@ -303,3 +303,18 @@ checks. This covers serial idempotence with a recycled Linux descriptor.
 
 The baseline has 58 groups. Each proposed-contract control has 53 passes and
 the same five expected failures.
+
+## Listener restart with a registered client, November 30, 2026
+
+A serial Linux IPv4 loopback fixture shuts down one ephemeral listener while a
+registered client remains, then opens a new ephemeral listener on the same
+server. The new acceptance is registered alongside the first client.
+Disconnecting the first closes its descriptor and leaves the second registration
+and running listener intact. The new connection receives all three bytes of a
+payload containing an embedded NUL. A native peek confirms all three bytes are
+queued before legacy Receive is called. The fixture guards close remaining
+descriptors, and the final descriptor inventory and CTest watchdog apply.
+Concurrent lifecycle behavior and fixed-port rebinding remain open.
+
+The baseline has 61 groups. Each proposed-contract control has 56 passes and
+the same five expected failures.

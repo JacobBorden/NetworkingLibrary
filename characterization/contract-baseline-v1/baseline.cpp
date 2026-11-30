@@ -720,6 +720,62 @@ int main(int argc,char**) {
               && remote.sin_port == local.sin_port,
               "server destruction leaves its registered TCP socket connected");
     }
+    {
+        // Keep a registered connection alive across a listener restart.
+        Fd original_peer{::socket(AF_INET, SOCK_STREAM, 0)};
+        server_listener = -1;
+        capture_listener = true;
+        Networking::Server server(0, Networking::IPv4, "restart.log");
+        capture_listener = false;
+        Fd original_listener{server_listener};
+        connect_loopback_peer(original_listener.fd, original_peer.fd);
+        const auto original = server.Accept();
+        Fd original_fd{original.clientSocket};
+
+        server.Shutdown();
+        if (::fcntl(original_listener.fd, F_GETFD) != -1 || errno != EBADF)
+            throw std::runtime_error("restart fixture requires a closed original listener");
+        original_listener.fd = -1;
+        if (::fcntl(original_fd.fd, F_GETFD) == -1) {
+            if (errno == EBADF) original_fd.fd = -1;
+            throw std::runtime_error("restart fixture requires a live original client");
+        }
+        server_listener = -1;
+        capture_listener = true;
+        const bool restarted = server.CreateServerSocket(0, Networking::IPv4);
+        capture_listener = false;
+        Fd new_listener{server_listener};
+        Fd new_peer{::socket(AF_INET, SOCK_STREAM, 0)};
+        connect_loopback_peer(new_listener.fd, new_peer.fd);
+        const auto current = server.Accept();
+        Fd current_fd{current.clientSocket};
+        const auto clients = server.getClients();
+        check(restarted && server.ServerIsRunning() && clients.size() == 2
+              && clients.front() == original && clients.back() == current,
+              "restarted listener accepts a client alongside the original registration");
+
+        server.DisconnectClient(original);
+        const bool original_closed = ::fcntl(original_fd.fd, F_GETFD) == -1 && errno == EBADF;
+        if (original_closed) original_fd.fd = -1;
+        const bool current_open = ::fcntl(current_fd.fd, F_GETFD) != -1;
+        if (!current_open) current_fd.fd = -1;
+        const auto remaining = server.getClients();
+        check(original_closed && current_open && server.ServerIsRunning()
+              && remaining.size() == 1 && remaining.front() == current,
+              "disconnecting the original client preserves the new registration");
+
+        const std::array<char, 3> payload{'r', '\0', 's'};
+        if (::send(new_peer.fd, payload.data(), payload.size(), MSG_NOSIGNAL)
+            != static_cast<ssize_t>(payload.size()) || ::shutdown(new_peer.fd, SHUT_WR) != 0)
+            throw std::runtime_error("restart fixture send");
+        std::array<char, 3> queued{};
+        const bool received = current_open
+            && ::recv(current_fd.fd, queued.data(), queued.size(), MSG_PEEK | MSG_WAITALL)
+                == static_cast<ssize_t>(queued.size())
+            && queued == payload
+            && server.Receive(current) == std::vector<char>(payload.begin(), payload.end());
+        check(received, "client accepted after restart receives exact binary data");
+    }
     check(fd_count()==before,"harness explicit cleanup restores fd count");
     std::cout<<"RESULT "<<passes<<" passed "<<failures<<" failed\n";
     return failures?1:0;
