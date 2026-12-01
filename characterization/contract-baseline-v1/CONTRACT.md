@@ -318,3 +318,17 @@ Concurrent lifecycle behavior and fixed-port rebinding remain open.
 
 The baseline has 61 groups. Each proposed-contract control has 56 passes and
 the same five expected failures.
+
+## Restart on the original loopback port, December 1, 2026
+
+The serial Linux IPv4 fixture obtains a kernel-assigned port without accepting
+any connections on the original listener. After Shutdown closes that socket,
+it requests the resolved port explicitly and verifies the new listener is
+running at the same loopback endpoint. A client connects there and legacy
+Receive returns all three queued bytes, including an embedded NUL. Descriptor
+guards, the final descriptor inventory and the CTest watchdog apply. Rebinding
+with live or recently closed connections and concurrent lifecycle behavior
+remain unqualified.
+
+The baseline has 63 groups. Each proposed-contract control has 58 passes and
+the same five expected failures.

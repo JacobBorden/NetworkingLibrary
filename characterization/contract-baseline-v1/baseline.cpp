@@ -170,7 +170,7 @@ static void queue_binary_chunk(const Pair& pair) {
         || queued != payload)
         throw std::runtime_error("binary chunk fixture precondition");
 }
-static void connect_loopback_peer(int listener, int peer) {
+static sockaddr_in loopback_listener_address(int listener) {
     sockaddr_in listener_address{};
     socklen_t address_size = sizeof listener_address;
     if (listener < 0
@@ -179,8 +179,12 @@ static void connect_loopback_peer(int listener, int peer) {
         || listener_address.sin_family != AF_INET
         || listener_address.sin_addr.s_addr != htonl(INADDR_LOOPBACK)
         || listener_address.sin_port == 0)
-        throw std::runtime_error("server fixture requires an ephemeral IPv4 loopback listener");
-    if (::connect(peer, reinterpret_cast<const sockaddr*>(&listener_address), address_size) != 0)
+        throw std::runtime_error("server fixture requires a bound IPv4 loopback listener");
+    return listener_address;
+}
+static void connect_loopback_peer(int listener, int peer) {
+    const auto listener_address = loopback_listener_address(listener);
+    if (::connect(peer, reinterpret_cast<const sockaddr*>(&listener_address), sizeof listener_address) != 0)
         throw std::runtime_error("server fixture connect");
     pollfd listener_ready{listener, POLLIN, 0};
     if (::poll(&listener_ready, 1, 1000) != 1 || !(listener_ready.revents & POLLIN))
@@ -775,6 +779,45 @@ int main(int argc,char**) {
             && queued == payload
             && server.Receive(current) == std::vector<char>(payload.begin(), payload.end());
         check(received, "client accepted after restart receives exact binary data");
+    }
+    {
+        // No established connection can retain the old local port.
+        server_listener = -1;
+        capture_listener = true;
+        Networking::Server server(0, Networking::IPv4, "same-port-restart.log");
+        capture_listener = false;
+        Fd original_listener{server_listener};
+        const auto original_address = loopback_listener_address(original_listener.fd);
+        server.Shutdown();
+        if (::fcntl(original_listener.fd, F_GETFD) != -1 || errno != EBADF)
+            throw std::runtime_error("same-port fixture requires a closed original listener");
+        original_listener.fd = -1;
+
+        server_listener = -1;
+        capture_listener = true;
+        const bool restarted =
+            server.CreateServerSocket(ntohs(original_address.sin_port), Networking::IPv4);
+        capture_listener = false;
+        Fd listener{server_listener};
+        const auto rebound_address = loopback_listener_address(listener.fd);
+        check(restarted && server.ServerIsRunning()
+              && rebound_address.sin_port == original_address.sin_port,
+              "restarted listener binds the original loopback port");
+
+        Fd peer{::socket(AF_INET, SOCK_STREAM, 0)};
+        connect_loopback_peer(listener.fd, peer.fd);
+        const auto client = server.Accept();
+        Fd accepted{client.clientSocket};
+        const std::array<char, 3> payload{'p', '\0', 'q'};
+        if (::send(peer.fd, payload.data(), payload.size(), MSG_NOSIGNAL)
+            != static_cast<ssize_t>(payload.size()) || ::shutdown(peer.fd, SHUT_WR) != 0)
+            throw std::runtime_error("same-port restart fixture send");
+        std::array<char, 3> queued{};
+        if (::recv(accepted.fd, queued.data(), queued.size(), MSG_PEEK | MSG_WAITALL)
+                != static_cast<ssize_t>(queued.size()) || queued != payload)
+            throw std::runtime_error("same-port restart fixture payload was not queued");
+        check(server.Receive(client) == std::vector<char>(payload.begin(), payload.end()),
+              "client accepted on the original port receives exact binary data");
     }
     check(fd_count()==before,"harness explicit cleanup restores fd count");
     std::cout<<"RESULT "<<passes<<" passed "<<failures<<" failed\n";
