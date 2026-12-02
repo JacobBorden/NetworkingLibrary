@@ -819,6 +819,48 @@ int main(int argc,char**) {
         check(server.Receive(client) == std::vector<char>(payload.begin(), payload.end()),
               "client accepted on the original port receives exact binary data");
     }
+    {
+        server_listener = -1;
+        capture_listener = true;
+        Networking::Server server(0, Networking::IPv4, "live-client-same-port.log");
+        capture_listener = false;
+        Fd listener{server_listener};
+        auto original_address = loopback_listener_address(listener.fd);
+        Fd peer{::socket(AF_INET, SOCK_STREAM, 0)};
+        connect_loopback_peer(listener.fd, peer.fd);
+        const auto client = server.Accept();
+        Fd accepted{client.clientSocket};
+
+        server.Shutdown();
+        if (::fcntl(listener.fd, F_GETFD) != -1 || errno != EBADF)
+            throw std::runtime_error("live-client fixture requires a closed original listener");
+        listener.fd = -1;
+        if (::fcntl(accepted.fd, F_GETFD) == -1) {
+            if (errno == EBADF) accepted.fd = -1;
+            throw std::runtime_error("live-client fixture requires an open accepted descriptor");
+        }
+
+        // Probe the native bind outcome without entering the legacy retry path.
+        Fd probe{::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+        const int bound = ::bind(probe.fd, reinterpret_cast<sockaddr*>(&original_address),
+                                 sizeof original_address);
+        const int bind_error = bound == -1 ? errno : 0;
+        check(bound == -1 && bind_error == EADDRINUSE && !server.ServerIsRunning(),
+              "native same-port bind without address reuse fails while an accepted socket lives");
+
+        const std::array<char, 3> payload{'l', '\0', 'v'};
+        if (::send(peer.fd, payload.data(), payload.size(), MSG_NOSIGNAL)
+            != static_cast<ssize_t>(payload.size()) || ::shutdown(peer.fd, SHUT_WR) != 0)
+            throw std::runtime_error("live-client fixture send");
+        std::array<char, 3> queued{};
+        if (::recv(accepted.fd, queued.data(), queued.size(), MSG_PEEK | MSG_WAITALL)
+                != static_cast<ssize_t>(queued.size()) || queued != payload)
+            throw std::runtime_error("live-client fixture payload was not queued");
+        const auto clients = server.getClients();
+        check(clients.size() == 1 && clients.front() == client
+              && server.Receive(client) == std::vector<char>(payload.begin(), payload.end()),
+              "registered client receives exact binary data after same-port bind is rejected");
+    }
     check(fd_count()==before,"harness explicit cleanup restores fd count");
     std::cout<<"RESULT "<<passes<<" passed "<<failures<<" failed\n";
     return failures?1:0;

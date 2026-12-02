@@ -332,3 +332,17 @@ remain unqualified.
 
 The baseline has 63 groups. Each proposed-contract control has 58 passes and
 the same five expected failures.
+
+## Original port with a live accepted connection, December 2, 2026
+
+The serial Linux IPv4 fixture accepts a peer on a kernel-assigned loopback
+port and confirms Shutdown closes the listener while the accepted descriptor
+stays open. A new native TCP socket without address reuse receives EADDRINUSE
+when binding the original endpoint. The original registration survives and
+legacy Receive returns all three queued bytes, including an embedded NUL.
+Descriptor guards, the final descriptor inventory and the CTest watchdog apply.
+The probe covers the Linux bind precondition. Legacy retry behavior, address
+reuse options, recently closed connections and concurrent lifecycle remain open.
+
+The baseline has 65 groups. Each proposed-contract control has 60 passes and
+the same five expected failures.
