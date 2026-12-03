@@ -346,3 +346,17 @@ reuse options, recently closed connections and concurrent lifecycle remain open.
 
 The baseline has 65 groups. Each proposed-contract control has 60 passes and
 the same five expected failures.
+
+## Original port after a server-initiated graceful close, December 3, 2026
+
+The serial Linux IPv4 fixture starts on a kernel-assigned loopback port. The
+accepted socket sends FIN first, and native receives observe EOF in both
+directions before the descriptors close. DisconnectClient and Shutdown close
+the accepted socket and listener and clear the registration and running state.
+After closing the peer, a new native TCP socket without address reuse receives
+EADDRINUSE on the original endpoint. This characterizes immediate rebinding
+after the server actively closes. Legacy bind retries, address reuse options and
+concurrent lifecycle remain open.
+
+The baseline has 67 groups. Each proposed-contract control has 62 passes and
+the same five expected failures.

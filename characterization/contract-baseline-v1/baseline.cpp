@@ -861,6 +861,57 @@ int main(int argc,char**) {
               && server.Receive(client) == std::vector<char>(payload.begin(), payload.end()),
               "registered client receives exact binary data after same-port bind is rejected");
     }
+    {
+        server_listener = -1;
+        capture_listener = true;
+        Networking::Server server(0, Networking::IPv4, "closed-client-same-port.log");
+        capture_listener = false;
+        Fd listener{server_listener};
+        auto original_address = loopback_listener_address(listener.fd);
+        Fd peer{::socket(AF_INET, SOCK_STREAM, 0)};
+        connect_loopback_peer(listener.fd, peer.fd);
+        const auto client = server.Accept();
+        Fd accepted{client.clientSocket};
+
+        // Drain the server's FIN before the peer sends its own. This makes the
+        // server the active closer and avoids a simultaneous-close race.
+        char byte{};
+        pollfd peer_ready{peer.fd, POLLIN, 0};
+        if (::shutdown(accepted.fd, SHUT_WR) != 0
+            || ::poll(&peer_ready, 1, 1000) != 1
+            || ::recv(peer.fd, &byte, 1, MSG_DONTWAIT) != 0)
+            throw std::runtime_error("same-port fixture peer did not observe server FIN");
+
+        pollfd server_ready{accepted.fd, POLLIN, 0};
+        if (::shutdown(peer.fd, SHUT_WR) != 0
+            || ::poll(&server_ready, 1, 1000) != 1
+            || ::recv(accepted.fd, &byte, 1, MSG_DONTWAIT) != 0)
+            throw std::runtime_error("same-port fixture server did not observe peer FIN");
+
+        server.DisconnectClient(client);
+        const bool accepted_closed = ::fcntl(accepted.fd, F_GETFD) == -1 && errno == EBADF;
+        if (accepted_closed) accepted.fd = -1;
+        server.Shutdown();
+        const bool listener_closed = ::fcntl(listener.fd, F_GETFD) == -1 && errno == EBADF;
+        if (listener_closed) listener.fd = -1;
+        check(accepted_closed && listener_closed && server.getClients().empty()
+              && !server.ServerIsRunning(),
+              "graceful disconnect and shutdown close the accepted socket and listener");
+
+        if (!accepted_closed || !listener_closed)
+            throw std::runtime_error("same-port probe requires closed server descriptors");
+        const int peer_socket = peer.fd;
+        peer.fd = -1;
+        if (::close(peer_socket) != 0)
+            throw std::runtime_error("same-port fixture peer close");
+
+        Fd probe{::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+        const int bound = ::bind(probe.fd, reinterpret_cast<sockaddr*>(&original_address),
+                                 sizeof original_address);
+        const int bind_error = bound == -1 ? errno : 0;
+        check(bound == -1 && bind_error == EADDRINUSE,
+              "native same-port bind without address reuse fails after server-initiated close");
+    }
     check(fd_count()==before,"harness explicit cleanup restores fd count");
     std::cout<<"RESULT "<<passes<<" passed "<<failures<<" failed\n";
     return failures?1:0;
