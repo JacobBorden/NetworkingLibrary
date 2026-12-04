@@ -360,3 +360,16 @@ concurrent lifecycle remain open.
 
 The baseline has 67 groups. Each proposed-contract control has 62 passes and
 the same five expected failures.
+
+## Replacement-only address reuse after graceful close, December 4, 2026
+
+The same serial Linux IPv4 fixture verifies that the legacy listener leaves
+SO_REUSEADDR disabled. After the server-initiated graceful close, and after the
+probe without address reuse is destroyed, a fresh TCP socket enables
+SO_REUSEADDR before binding the original loopback endpoint. This bind also
+returns EADDRINUSE. The fixture covers immediate replacement of a legacy
+listener whose reuse option was disabled. Reuse enabled on both generations
+and legacy bind retries remain unqualified.
+
+The baseline has 69 groups. Each proposed-contract control has 64 passes and
+the same five expected failures.
