@@ -373,3 +373,16 @@ and legacy bind retries remain unqualified.
 
 The baseline has 69 groups. Each proposed-contract control has 64 passes and
 the same five expected failures.
+
+## Address reuse on both listeners after graceful close, December 10, 2026
+
+A native Linux IPv4 listener enables SO_REUSEADDR before binding a
+kernel-assigned loopback port. Its accepted socket initiates shutdown, and
+each side observes EOF before the descriptors close. A fresh socket without
+SO_REUSEADDR receives EADDRINUSE on the original endpoint. A second socket
+enables SO_REUSEADDR and successfully binds and listens on the same endpoint.
+Together with the replacement-only probe above, this characterizes immediate
+reuse after an orderly close on Linux. Legacy bind retries remain open.
+
+The baseline has 71 groups. Each proposed-contract control has 66 passes and
+the same five expected failures.

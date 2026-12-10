@@ -190,6 +190,19 @@ static void connect_loopback_peer(int listener, int peer) {
     if (::poll(&listener_ready, 1, 1000) != 1 || !(listener_ready.revents & POLLIN))
         throw std::runtime_error("server fixture accept deadline");
 }
+static void finish_tcp_writes(int sender, int receiver) {
+    char byte{};
+    pollfd ready{receiver, POLLIN, 0};
+    if (::shutdown(sender, SHUT_WR) != 0
+        || ::poll(&ready, 1, 1000) != 1
+        || ::recv(receiver, &byte, 1, MSG_DONTWAIT) != 0)
+        throw std::runtime_error("same-port fixture did not observe peer EOF");
+}
+static void enable_address_reuse(int socket) {
+    const int enabled = 1;
+    if (::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof enabled) != 0)
+        throw std::runtime_error("same-port fixture SO_REUSEADDR setup");
+}
 static int fd_count(){DIR* d=opendir("/proc/self/fd");if(!d) throw std::runtime_error("fd inventory");int n=0;while(readdir(d))++n;closedir(d);return n;}
 int main(int argc,char**) {
     const bool contract=argc>1;
@@ -881,18 +894,8 @@ int main(int argc,char**) {
 
         // Drain the server's FIN before the peer sends its own. This makes the
         // server the active closer and avoids a simultaneous-close race.
-        char byte{};
-        pollfd peer_ready{peer.fd, POLLIN, 0};
-        if (::shutdown(accepted.fd, SHUT_WR) != 0
-            || ::poll(&peer_ready, 1, 1000) != 1
-            || ::recv(peer.fd, &byte, 1, MSG_DONTWAIT) != 0)
-            throw std::runtime_error("same-port fixture peer did not observe server FIN");
-
-        pollfd server_ready{accepted.fd, POLLIN, 0};
-        if (::shutdown(peer.fd, SHUT_WR) != 0
-            || ::poll(&server_ready, 1, 1000) != 1
-            || ::recv(accepted.fd, &byte, 1, MSG_DONTWAIT) != 0)
-            throw std::runtime_error("same-port fixture server did not observe peer FIN");
+        finish_tcp_writes(accepted.fd, peer.fd);
+        finish_tcp_writes(peer.fd, accepted.fd);
 
         server.DisconnectClient(client);
         const bool accepted_closed = ::fcntl(accepted.fd, F_GETFD) == -1 && errno == EBADF;
@@ -921,16 +924,44 @@ int main(int argc,char**) {
         }
 
         Fd reuse_probe{::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
-        const int enable_reuse = 1;
-        if (::setsockopt(reuse_probe.fd, SOL_SOCKET, SO_REUSEADDR,
-                         &enable_reuse, sizeof enable_reuse) != 0)
-            throw std::runtime_error("same-port probe SO_REUSEADDR setup");
+        enable_address_reuse(reuse_probe.fd);
         const int reuse_bound = ::bind(reuse_probe.fd,
                                       reinterpret_cast<const sockaddr*>(&original_address),
                                       sizeof original_address);
         const int reuse_bind_error = reuse_bound == -1 ? errno : 0;
         check(reuse_bound == -1 && reuse_bind_error == EADDRINUSE,
               "replacement-only SO_REUSEADDR fails after legacy server-initiated close");
+    }
+    {
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        {
+            Fd listener{::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+            enable_address_reuse(listener.fd);
+            if (::bind(listener.fd, reinterpret_cast<const sockaddr*>(&address), sizeof address) != 0
+                || ::listen(listener.fd, 1) != 0)
+                throw std::runtime_error("reusable loopback listener setup");
+            address = loopback_listener_address(listener.fd);
+            Fd peer{::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+            connect_loopback_peer(listener.fd, peer.fd);
+            Fd accepted{::accept(listener.fd, nullptr, nullptr)};
+            finish_tcp_writes(accepted.fd, peer.fd);
+            finish_tcp_writes(peer.fd, accepted.fd);
+        }
+        const auto* endpoint = reinterpret_cast<const sockaddr*>(&address);
+        {
+            Fd probe{::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+            const int bound = ::bind(probe.fd, endpoint, sizeof address);
+            const int bind_error = bound == -1 ? errno : 0;
+            check(bound == -1 && bind_error == EADDRINUSE,
+                  "original-only SO_REUSEADDR leaves the closed connection's port unavailable");
+        }
+        Fd replacement{::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+        enable_address_reuse(replacement.fd);
+        check(::bind(replacement.fd, endpoint, sizeof address) == 0
+              && ::listen(replacement.fd, 1) == 0,
+              "SO_REUSEADDR on both listeners allows listening again on the original loopback port");
     }
     check(fd_count()==before,"harness explicit cleanup restores fd count");
     std::cout<<"RESULT "<<passes<<" passed "<<failures<<" failed\n";
