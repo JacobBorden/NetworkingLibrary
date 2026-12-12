@@ -20,6 +20,7 @@ for mode in ['Debug','Release']:
     run(mode+'-configure',['cmake','-S',str(repo/'characterization/contract-baseline-v1'),'-B',str(build),'-DCMAKE_BUILD_TYPE='+mode])
     run(mode+'-build',['cmake','--build',str(build),'-j2'])
     run(mode+'-characterization',['ctest','--test-dir',str(build),'-R','^legacy_characterization$','--output-on-failure'])
+    run(mode+'-bind-retry',['ctest','--test-dir',str(build),'-R','^legacy_bind_retry$','--no-tests=error','--verbose'])
     run(mode+'-contract-gaps',['ctest','--test-dir',str(build),'-R','^proposed_binary_contract$','--output-on-failure'],8)
 # CTest timeouts apply to every run; require 100 consecutive repetitions.
 run('repeat-100',['ctest','--test-dir',str(out/'debug'),'-R','^legacy_characterization$','--repeat','until-fail:100','--output-on-failure'])

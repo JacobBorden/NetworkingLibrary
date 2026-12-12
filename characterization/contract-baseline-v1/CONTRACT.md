@@ -386,3 +386,17 @@ reuse after an orderly close on Linux. Legacy bind retries remain open.
 
 The baseline has 71 groups. Each proposed-contract control has 66 passes and
 the same five expected failures.
+
+## Legacy bind retry after port contention
+
+A child process reserves a kernel-assigned IPv4 loopback port and constructs
+the legacy server on that port. A forwarding bind observer records the native
+`EADDRINUSE` and then closes the competitor. After the production retry delay,
+the next bind succeeds on the same server socket. The `EADDRINUSE` handler
+falls through into the `EADDRNOTAVAIL` handler after the recursive bind
+returns. That handler waits and attempts to bind the already-bound socket
+again. The kernel returns `EINVAL` and the process exits with `EXIT_FAILURE`.
+
+CTest runs this child-process check once per build mode with a 20-second
+watchdog. The 100-repeat suite retains its existing 71 groups. Sustained
+contention and concurrent lifecycle remain open.
