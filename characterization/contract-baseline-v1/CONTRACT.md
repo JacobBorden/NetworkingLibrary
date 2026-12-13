@@ -49,7 +49,15 @@ Only the harness requests cxx_std_20. The untouched legacy targets still have no
 
 ## Executable regression baseline
 
-Run `python3 characterization/contract-baseline-v1/run.py --output <absolute-evidence-directory>` from the canonical repository. The runner records commands, cwd, exit codes and logs. Root CMake remains untouched. Legacy characterization asserts known outcomes; proposed_binary_contract deliberately fails on five unmet expectations. Do not invert its expected failure into feature acceptance. The short-write/short-read comparisons express the gap to proposed send-all/receive-exact helpers; they do not assert that legacy Send promised send-all semantics. The runner verifies the exact five gap labels and result count, so a crash or unrelated test failure cannot satisfy the expected-failure gate.
+Run `python3 characterization/contract-baseline-v1/run.py --output <absolute-evidence-directory>` from the repository root. The runner records commands, cwd, exit codes and logs. Legacy characterization asserts known outcomes; proposed_binary_contract deliberately fails on five unmet expectations. Do not invert its expected failure into feature acceptance. The short-write/short-read comparisons express the gap to proposed send-all/receive-exact helpers; they do not assert that legacy Send promised send-all semantics. The runner verifies the exact five gap labels and result count, so a crash or unrelated test failure cannot satisfy the expected-failure gate.
+
+Root CTest registers `legacy_characterization` and `legacy_bind_retry` for
+top-level Linux builds with GCC or Clang and CMake 3.20 or newer. Use
+`-DBUILD_TESTING=OFF` for a library-only build. Consumers adding this
+repository as a subdirectory do not build the fixtures. Root CI runs both
+Debug and Release with `ctest --output-on-failure --no-tests=error`. The
+standalone characterization workflow continues to run the five expected
+contract gaps.
 
 Eleven groups cover empty send, 511/512/513 ASCII byte equality over real ephemeral TCP IPv4 loopback, embedded NUL truncation, all-byte payload beginning with NUL, scripted short read, scripted short write, real orderly EOF, invalid descriptor resize-before-error, and explicit harness cleanup restoring /proc/self/fd count. GNU linker send/recv wrappers force two partial-transfer cases independently of scheduling. The harness explicitly closes its native descriptors and listener; the fd check does not establish library destructor correctness. A 10-second CTest watchdog bounds every execution. No real partial-transfer, large-buffer, reset, timeout, cancellation or Windows support is claimed.
 
