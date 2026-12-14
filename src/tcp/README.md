@@ -1,0 +1,57 @@
+# Linux IPv4 loopback candidate
+
+The top-level `networking_loopback` target uses C++20 on Linux with GCC or Clang
+and CMake 3.20 or newer. It is excluded from the default build unless needed by
+the root tests. The legacy CLIENT and SERVER APIs and embedded builds are unchanged.
+
+Include `tcp/loopback.h` and use `Networking::tcp`. Listen on 127.0.0.1 with
+`Listener::listen()` for an ephemeral port, then pass the owner's `port()` to
+`Socket::connect`. A fixed listener port may be 0 through 65535. Connect requires
+1 through 65535. A successful listen, connect or accept returns a move-only owner
+and `Status::complete`. Other outcomes return a closed owner. Closing a listener
+leaves accepted sockets open. Moving transfers sole ownership, and closing twice
+is safe. Serialize all operations, moves and closes for each owner.
+
+## Byte results
+
+Supply a byte span and a single absolute steady-clock deadline. The caller owns
+storage and chooses the message size. No operation adds a terminator or resizes
+storage. Only the first `bytes` of a receive span hold newly received data.
+
+| Result | Meaning |
+| --- | --- |
+| complete | An empty span or the whole send_all or receive_exact span transferred |
+| progress | send_some or receive_some transferred a positive count, possibly the whole span |
+| eof | An orderly peer close ended a receive |
+| timeout | The deadline was reached |
+| cancelled | The supplied stop token requested cancellation |
+| error | The error field holds the native errno or EIO for a zero-length result on a nonempty send |
+
+Each result includes all bytes committed by this operation. EOF, failure, timeout
+and cancellation leave the descriptor owned by the caller. Its peer may have
+disconnected. A partial send cannot be rolled back. The caller decides whether
+to resume at the returned offset or close.
+
+Empty spans complete first. For nonempty transfers, invalid ownership precedes
+stop, then expiry, then the next nonblocking attempt. A completed attempt wins
+over a later stop. Sleeps in ppoll are capped at 10 ms and the remaining time.
+Scheduling may delay wakeup. The [status policy](../../characterization/status-policy-v1/POLICY.md)
+describes how retries preserve progress.
+
+## Comparison
+
+Run a top-level Debug or Release build with BUILD_TESTING enabled, then
+`ctest --test-dir build --no-tests=error -V`. The native test repeats 100 times
+under a CTest watchdog. It checks both directions, real transfers larger than
+socket buffers, forced short calls and interruption, terminal outcomes and
+descriptor cleanup. Linker wrappers limit real transfers or inject specific
+errors. The large transfers run without injected faults.
+
+The [legacy driver](../../characterization/contract-baseline-v1/run.py) independently
+checks that embedded NUL, all byte values, fragmented reads, short writes and
+negative receive handling still fail its proposed contract. All five must pass
+on the new path. Legacy implementation details such as process exit during a
+bind retry are outside the replacement contract.
+
+This slice covers serialized Linux loopback only. Concurrent shutdown, Windows,
+packaging and http-server integration still require separate qualification.

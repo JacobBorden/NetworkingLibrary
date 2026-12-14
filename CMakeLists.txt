@@ -12,8 +12,13 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR
    AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
    AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$"
    AND NOT CMAKE_VERSION VERSION_LESS 3.20)
+    # Opt in by linking this target or enabling the root tests.
+    add_library(networking_loopback STATIC EXCLUDE_FROM_ALL src/tcp/loopback.cpp)
+    target_compile_features(networking_loopback PUBLIC cxx_std_20)
+    target_include_directories(networking_loopback PUBLIC src)
     include(CTest)
     if(BUILD_TESTING)
         add_subdirectory(characterization/contract-baseline-v1)
+        add_subdirectory(tests/tcp)
     endif()
 endif()
