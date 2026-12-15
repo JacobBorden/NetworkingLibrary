@@ -41,11 +41,21 @@ describes how retries preserve progress.
 ## Comparison
 
 Run a top-level Debug or Release build with BUILD_TESTING enabled, then
-`ctest --test-dir build --no-tests=error -V`. The native test repeats 100 times
+`ctest --test-dir build --no-tests=error -V`. `native_loopback_contract` repeats 100 times
 under a CTest watchdog. It checks both directions, real transfers larger than
 socket buffers, forced short calls and interruption, terminal outcomes and
 descriptor cleanup. Linker wrappers limit real transfers or inject specific
 errors. The large transfers run without injected faults.
+
+Run `ctest --test-dir build -R native_loopback_waits --no-tests=error -V` for
+ten rounds of in-flight cancellation and timeout on accept, connect, receive
+and send. A full Linux accept queue keeps connect pending. A peer that stops
+reading creates send backpressure. Each case must observe a real idle
+`ppoll` before returning. For cancellation a second thread requests stop
+after that observation, leaving all socket operations on the calling thread.
+The test allows 100 ms from the stop request or absolute deadline, with a
+30-second CTest watchdog. It checks the received prefix, drains the reported
+send count through EOF, and verifies descriptor cleanup after each group.
 
 The [legacy driver](../../characterization/contract-baseline-v1/run.py) independently
 checks that embedded NUL, all byte values, fragmented reads, short writes and

@@ -7,8 +7,11 @@
 #include <filesystem>
 #include <iostream>
 #include <netinet/in.h>
+#include <poll.h>
+#include <semaphore>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <sys/socket.h>
 #include <thread>
 #include <type_traits>
@@ -149,6 +152,16 @@ void large_transfer(Socket& from, Socket& to, const Bytes& data) {
     check(received == data, "large bytes");
 }
 
+const Bytes& large_payload() {
+    static const Bytes large = [] {
+        Bytes bytes(4 * 1024 * 1024 + 1);
+        for (size_t i = 0; i < bytes.size(); ++i)
+            bytes[i] = static_cast<std::byte>((i * 37 + (i >> 16)) & 255);
+        return bytes;
+    }();
+    return large;
+}
+
 void byte_contract() {
     Pair p;
     Listener moved(std::move(p.listener));
@@ -191,12 +204,7 @@ void byte_contract() {
         script = {};
     }
 
-    static const Bytes large = [] {
-        Bytes bytes(4 * 1024 * 1024 + 1);
-        for (size_t i = 0; i < bytes.size(); ++i)
-            bytes[i] = static_cast<std::byte>((i * 37 + (i >> 16)) & 255);
-        return bytes;
-    }();
+    const auto& large = large_payload();
     for (int fd : {client_fd, accepted_fd}) {
         for (int option : {SO_SNDBUF, SO_RCVBUF}) {
             const int cap = 256 * 1024;
@@ -308,13 +316,135 @@ void connection_contract() {
     check(matches(replacement.send_all(data, limit()), 0, Status::error, EPIPE), "broken pipe without SIGPIPE");
 }
 
+// Observe a real idle poll before requesting stop. No other thread touches the
+// owner, and no readiness result or clock value is injected.
+struct WaitProbe {
+    short events;
+    bool idle = false;
+    std::binary_semaphore blocked{0};
+};
+thread_local WaitProbe* probe = nullptr;
+
+extern "C" int __real_ppoll(pollfd*, nfds_t, const timespec*, const sigset_t*);
+extern "C" int __wrap_ppoll(pollfd* fds, nfds_t count, const timespec* timeout, const sigset_t* mask) {
+    if (probe) {
+        check(count == 1 && fds[0].events == probe->events, "wait direction");
+        check(timeout && timeout->tv_sec == 0 && timeout->tv_nsec > 0
+              && timeout->tv_nsec <= 10'000'000, "bounded poll interval");
+    }
+    const int result = __real_ppoll(fds, count, timeout, mask);
+    if (probe && !probe->idle && result == 0) {
+        probe->idle = true;
+        probe->blocked.release();
+    }
+    return result;
+}
+
+template<class Operation>
+auto blocked_operation(short events, Status expected, const char* name, Operation operation) {
+    WaitProbe wait{events};
+    std::stop_source source;
+    Deadline requested{};
+    std::jthread canceller;
+    if (expected == Status::cancelled) {
+        canceller = std::jthread([&] {
+            if (wait.blocked.try_acquire_for(3s)) {
+                requested = Clock::now();
+                source.request_stop();
+            }
+        });
+    }
+    const auto deadline = expected == Status::timeout ? Clock::now() + 35ms : limit();
+    probe = &wait;
+    auto result = operation(deadline, source.get_token());
+    const auto finished = Clock::now();
+    probe = nullptr;
+    if (canceller.joinable())
+        canceller.join();
+    const auto boundary = expected == Status::timeout ? deadline : requested;
+    if (!wait.idle || result.status != expected || result.error
+        || finished < boundary || finished > boundary + 100ms) {
+        std::cerr << name << " expected " << (expected == Status::timeout ? "timeout" : "cancellation")
+                  << ", idle poll=" << wait.idle << ", status=" << static_cast<int>(result.status)
+                  << ", errno=" << result.error.value() << ", delay (ms)="
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(finished - boundary).count()
+                  << '\n';
+        check(false, name);
+    }
+    return result;
+}
+
+void blocked_setup(Status expected) {
+    auto listener = acquire(Listener::listen());
+    const int fd = client_fd; // Last socket created by Listener::listen.
+    const auto accepted = blocked_operation(POLLIN, expected, "blocked accept",
+        [&](Deadline deadline, std::stop_token stop) { return listener.accept(deadline, stop); });
+    check(!accepted.owner.is_open() && listener.is_open(), "accept retained listener");
+
+    // Linux admits one queued connection at backlog zero. Keep it unaccepted
+    // so the next nonblocking connect really waits for write readiness.
+    check(::listen(fd, 0) == 0, "limit accept queue");
+    auto queued = acquire(Socket::connect(listener.port(), limit()));
+    const auto before = live;
+    const auto pending = blocked_operation(POLLOUT, expected, "pending connect",
+        [&](Deadline deadline, std::stop_token stop) {
+            return Socket::connect(listener.port(), deadline, stop);
+        });
+    check(!pending.owner.is_open() && live == before, "pending connect released temporary socket");
+    auto peer = acquire(listener.accept(limit()));
+    exchange_bytes(queued, peer, {std::byte{42}}, "queued connection survives");
+}
+
+void blocked_transfers(Status expected) {
+    Pair p;
+    const Bytes prefix{std::byte{42}, std::byte{}};
+    check(matches(p.client.send_all(prefix, limit()), prefix.size()), "queue prefix");
+    Bytes buffer(3, std::byte{99});
+    const auto read = blocked_operation(POLLIN, expected, "blocked receive",
+        [&](Deadline deadline, std::stop_token stop) {
+            return p.server.receive_exact(buffer, deadline, stop);
+        });
+    check(read.bytes == prefix.size() && std::equal(prefix.begin(), prefix.end(), buffer.begin())
+          && buffer.back() == std::byte{99} && p.server.is_open(), "receive preserves prefix and owner");
+
+    // Withhold reads and cap both ends so a real send stalls after progress.
+    const int cap = 32 * 1024;
+    check(::setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &cap, sizeof(cap)) == 0
+          && ::setsockopt(accepted_fd, SOL_SOCKET, SO_RCVBUF, &cap, sizeof(cap)) == 0,
+          "limit buffers for backpressure");
+    const auto& data = large_payload();
+    const auto sent = blocked_operation(POLLOUT, expected, "backpressured send",
+        [&](Deadline deadline, std::stop_token stop) {
+            return p.client.send_all(data, deadline, stop);
+        });
+    check(sent.bytes > 0 && sent.bytes < data.size() && p.client.is_open(), "partial send and owner");
+    p.client.close();
+    // Read one byte past the reported count. EOF must land exactly there.
+    Bytes received(sent.bytes + 1);
+    check(matches(p.server.receive_exact(received, limit()), sent.bytes, Status::eof)
+          && std::equal(data.begin(), data.begin() + sent.bytes, received.begin()),
+          "delivered bytes match committed send prefix");
+}
+
 auto fd_count() {
     return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
                          std::filesystem::directory_iterator{});
 }
 
-int main() {
+int main(int argc, char** argv) {
     const auto before = fd_count();
+    if (argc == 2 && std::string_view(argv[1]) == "--waits") {
+        for (int iteration = 0; iteration < 10; ++iteration) {
+            for (auto status : {Status::cancelled, Status::timeout}) {
+                blocked_setup(status);
+                blocked_transfers(status);
+                check(live.empty() && fd_count() == before, "no descriptor growth after waits");
+            }
+        }
+        std::cout << "PASS 10 rounds of blocked accept, connect, receive and send cancellation and timeout\n";
+        return 0;
+    }
+    check(argc == 1, "unexpected argument");
     for (int iteration = 0; iteration < 100; ++iteration) {
         byte_contract();
         outcomes();
