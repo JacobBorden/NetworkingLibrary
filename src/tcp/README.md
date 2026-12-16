@@ -57,6 +57,18 @@ The test allows 100 ms from the stop request or absolute deadline, with a
 30-second CTest watchdog. It checks the received prefix, drains the reported
 send count through EOF, and verifies descriptor cleanup after each group.
 
+Run `ctest --test-dir build -R native_loopback_restart --no-tests=error -V`
+to exercise serialized listener restart on Linux. Cancel a waiting accept and
+wait for it to return before closing the listener. Existing connections retain
+their owners. Both the original and replacement listeners set SO_REUSEADDR
+before binding. The test reopens the same loopback port with an accepted
+connection still active and again after server-initiated closes and peer EOF.
+It checks binary requests and responses on all three connections, verifies
+that a closed listener cannot accept or close through a reused descriptor,
+and checks cleanup after each of 100 rounds under a 30-second watchdog.
+This covers replacement of this library's loopback listeners only. A legacy
+listener without address reuse can still prevent immediate rebinding.
+
 The [legacy driver](../../characterization/contract-baseline-v1/run.py) independently
 checks that embedded NUL, all byte values, fragmented reads, short writes and
 negative receive handling still fail its proposed contract. All five must pass

@@ -124,8 +124,8 @@ bool matches(Transfer result, size_t bytes, Status status = Status::complete, in
 }
 
 template<class T>
-T acquire(Acquisition<T> result) {
-    check(result.status == Status::complete && !result.error && result.owner.is_open(), "acquire");
+T acquire(Acquisition<T> result, const char* name = "acquire") {
+    check(result.status == Status::complete && !result.error && result.owner.is_open(), name);
     return std::move(result.owner);
 }
 
@@ -426,6 +426,59 @@ void blocked_transfers(Status expected) {
           "delivered bytes match committed send prefix");
 }
 
+void close_from_server(Socket& server, Socket& client) {
+    server.close();
+    std::array<std::byte, 1> buffer{};
+    check(matches(client.receive_some(buffer, limit()), 0, Status::eof), "server close delivers EOF");
+    client.close();
+}
+
+void restart_listener() {
+    auto original = acquire(Listener::listen());
+    const int port = original.port();
+    const int original_fd = client_fd; // Last socket created by Listener::listen.
+    auto first = acquire(Socket::connect(port, limit()));
+    auto retained = acquire(original.accept(limit()));
+    const auto before_stop = live;
+    auto stopped = blocked_operation(POLLIN, Status::cancelled, "stop with active client",
+        [&](Deadline deadline, std::stop_token stop) { return original.accept(deadline, stop); });
+    check(!stopped.owner.is_open() && original.port() == port && live == before_stop,
+          "stop released no active owner");
+    original.close();
+    check(!original.is_open() && !original.port() && !live.contains(original_fd) && live.size() == 2,
+          "close only the listener");
+
+    // No other opens intervene. Exercise stale operations on the old owner
+    // while the replacement occupies the same Linux descriptor slot.
+    auto replacement = acquire(Listener::listen(port), "rebind with live client");
+    check(replacement.port() == port && client_fd == original_fd, "live restart reuses port and fd");
+    auto second = acquire(Socket::connect(port, limit()));
+    original.close();
+    auto stale = original.accept(limit());
+    check(stale.status == Status::error && stale.error.value() == EBADF && !stale.owner.is_open(),
+          "old listener cannot consume queued connection");
+    auto fresh = acquire(replacement.accept(limit()));
+
+    const Bytes a{std::byte{'A'}, std::byte{}, std::byte{0xff}};
+    const Bytes b{std::byte{}, std::byte{'B'}, std::byte{1}};
+    exchange_bytes(first, retained, a, "retained request");
+    exchange_bytes(second, fresh, b, "replacement request");
+    exchange_bytes(retained, first, b, "retained response");
+    close_from_server(retained, first);
+    exchange_bytes(fresh, second, a, "replacement response after old peer EOF");
+    close_from_server(fresh, second);
+    replacement.close();
+    check(live.empty(), "both generations released");
+
+    auto restarted = acquire(Listener::listen(port), "rebind after server close");
+    check(restarted.port() == port, "same port after server close");
+    auto third = acquire(Socket::connect(port, limit()));
+    auto peer = acquire(restarted.accept(limit()));
+    exchange_bytes(third, peer, a, "reconnect request");
+    exchange_bytes(peer, third, b, "reconnect response");
+    close_from_server(peer, third);
+}
+
 auto fd_count() {
     return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
                          std::filesystem::directory_iterator{});
@@ -442,6 +495,14 @@ int main(int argc, char** argv) {
             }
         }
         std::cout << "PASS 10 rounds of blocked accept, connect, receive and send cancellation and timeout\n";
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--restart") {
+        for (int iteration = 0; iteration < 100; ++iteration) {
+            restart_listener();
+            check(live.empty() && fd_count() == before, "no descriptor growth after restart");
+        }
+        std::cout << "PASS 100 same-port restarts with live clients, descriptor reuse and orderly EOF\n";
         return 0;
     }
     check(argc == 1, "unexpected argument");
