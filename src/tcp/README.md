@@ -66,8 +66,26 @@ connection still active and again after server-initiated closes and peer EOF.
 It checks binary requests and responses on all three connections, verifies
 that a closed listener cannot accept or close through a reused descriptor,
 and checks cleanup after each of 100 rounds under a 30-second watchdog.
-This covers replacement of this library's loopback listeners only. A legacy
-listener without address reuse can still prevent immediate rebinding.
+This test covers replacement of this library's loopback listeners only.
+
+## Handoff from the legacy Linux server
+
+Run `ctest --test-dir build -R legacy_to_native_handoff --no-tests=error -V`
+for 100 paired trials under a 30-second watchdog. The legacy `Server` binds
+127.0.0.1 without SO_REUSEADDR. After `Shutdown()` closes its listener, a
+live accepted connection still blocks the candidate from binding the port.
+`Listener::listen(port)` must return `Status::error`, EADDRINUSE and a closed
+owner. The legacy connection must still deliver a NUL byte.
+
+| Close order after the failed bind | Immediate retry on the same port |
+| --- | --- |
+| Client closes, legacy server reads EOF and disconnects | Success. A new client and the candidate exchange binary requests and responses and observe orderly EOF. |
+| Legacy server disconnects, client reads EOF and closes | EADDRINUSE, even with no application socket left open. |
+
+The test checks each socket close and the process descriptor count in both
+cases. A server-side active close can leave the port in TIME_WAIT. Allow for
+a delayed restart in that case. This test measures only immediate reuse and
+does not establish a retry interval or a seamless upgrade guarantee.
 
 The [legacy driver](../../characterization/contract-baseline-v1/run.py) independently
 checks that embedded NUL, all byte values, fragmented reads, short writes and

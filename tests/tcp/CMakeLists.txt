@@ -1,6 +1,6 @@
 find_package(Threads REQUIRED)
 add_executable(loopback_contract loopback.cpp)
-target_link_libraries(loopback_contract PRIVATE networking_loopback Threads::Threads)
+target_link_libraries(loopback_contract PRIVATE networking_loopback SERVER Threads::Threads)
 target_link_options(loopback_contract PRIVATE
     -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=socket -Wl,--wrap=accept4 -Wl,--wrap=close
     -Wl,--wrap=ppoll)
@@ -12,3 +12,6 @@ set_tests_properties(native_loopback_waits PROPERTIES TIMEOUT 30 LABELS native-l
 
 add_test(NAME native_loopback_restart COMMAND loopback_contract --restart)
 set_tests_properties(native_loopback_restart PROPERTIES TIMEOUT 30 LABELS native-loopback)
+
+add_test(NAME legacy_to_native_handoff COMMAND loopback_contract --legacy-handoff)
+set_tests_properties(legacy_to_native_handoff PROPERTIES TIMEOUT 30 LABELS "legacy-characterization;native-loopback")

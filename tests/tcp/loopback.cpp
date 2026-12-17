@@ -1,4 +1,5 @@
 #include "tcp/loopback.h"
+#include "server/server.h"
 
 #include <algorithm>
 #include <array>
@@ -479,6 +480,59 @@ void restart_listener() {
     close_from_server(peer, third);
 }
 
+void expect_busy_port(int port, const char* name) {
+    const auto before = live;
+    auto attempt = Listener::listen(port);
+    check(attempt.status == Status::error && attempt.error.value() == EADDRINUSE
+          && !attempt.owner.is_open() && attempt.owner.port() == 0 && live == before, name);
+}
+
+void legacy_handoff(bool server_closes_first) {
+    Networking::Server legacy(0, Networking::IPv4, "/dev/null");
+    // GetPort() retains the requested port (zero). Read the kernel's choice
+    // from the listener observed by the socket wrapper before opening a client.
+    const int listener = client_fd;
+    sockaddr_in address{};
+    socklen_t size = sizeof(address);
+    check(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0
+          && address.sin_family == AF_INET && address.sin_addr.s_addr == htonl(INADDR_LOOPBACK)
+          && address.sin_port != 0, "legacy ephemeral loopback listener");
+    const int port = ntohs(address.sin_port);
+    auto client = acquire(Socket::connect(port, limit()));
+    auto peer = legacy.Accept();
+    // Legacy Accept uses accept, not the candidate's wrapped accept4.
+    check(peer.clientSocket >= 0 && live.insert(peer.clientSocket).second, "legacy accepted owner");
+    legacy.Shutdown();
+    check(!legacy.ServerIsRunning() && !live.contains(listener) && live.size() == 2,
+          "legacy shutdown retains accepted connection");
+    expect_busy_port(port, "legacy connection prevents immediate handoff");
+
+    const std::array request{std::byte{0}};
+    check(matches(client.send_all(request, limit()), 1)
+          && legacy.Receive(peer) == std::vector<char>{0}, "legacy connection survives failed bind");
+    if (server_closes_first) {
+        legacy.DisconnectClient(peer);
+        std::array<std::byte, 1> buffer{};
+        check(matches(client.receive_some(buffer, limit()), 0, Status::eof), "legacy server EOF");
+        client.close();
+        check(live.empty(), "legacy active close released owners");
+        expect_busy_port(port, "legacy server active close still blocks immediate reuse");
+        return;
+    }
+
+    client.close();
+    check(legacy.Receive(peer).empty(), "legacy server observed client EOF");
+    legacy.DisconnectClient(peer);
+    check(live.empty(), "legacy passive close released owners");
+    auto replacement = acquire(Listener::listen(port), "handoff after client EOF");
+    check(replacement.port() == port, "handoff preserved port");
+    auto next = acquire(Socket::connect(port, limit()));
+    auto accepted = acquire(replacement.accept(limit()));
+    exchange_bytes(next, accepted, {std::byte{'A'}, std::byte{}, std::byte{0xff}}, "handoff request");
+    exchange_bytes(accepted, next, {std::byte{}, std::byte{'B'}, std::byte{1}}, "handoff response");
+    close_from_server(accepted, next);
+}
+
 auto fd_count() {
     return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
                          std::filesystem::directory_iterator{});
@@ -503,6 +557,16 @@ int main(int argc, char** argv) {
             check(live.empty() && fd_count() == before, "no descriptor growth after restart");
         }
         std::cout << "PASS 100 same-port restarts with live clients, descriptor reuse and orderly EOF\n";
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--legacy-handoff") {
+        for (int iteration = 0; iteration < 100; ++iteration) {
+            for (bool server_first : {false, true}) {
+                legacy_handoff(server_first);
+                check(live.empty() && fd_count() == before, "no descriptor growth after legacy handoff");
+            }
+        }
+        std::cout << "PASS 100 legacy handoff pairs: live conflict, client-first reuse, server-first conflict\n";
         return 0;
     }
     check(argc == 1, "unexpected argument");
