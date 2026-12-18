@@ -50,6 +50,11 @@ struct Gate {
     std::error_code error{};
 };
 
+timespec poll_interval(Clock::duration remaining) {
+    const auto interval = std::min<Clock::duration>(remaining, 10ms);
+    return {0, std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count()};
+}
+
 // A readiness wake only permits another attempt after a fresh stop/time check.
 Gate before_attempt(int fd, Deadline deadline, std::stop_token stop, short wait_for = 0) {
     if (fd < 0)
@@ -63,8 +68,7 @@ Gate before_attempt(int fd, Deadline deadline, std::stop_token stop, short wait_
         if (!wait_for)
             return {Status::complete};
 
-        const auto interval = std::min<Clock::duration>(deadline - now, 10ms);
-        const timespec timeout{0, std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count()};
+        const auto timeout = poll_interval(deadline - now);
         pollfd item{fd, wait_for, 0};
         const int result = ::ppoll(&item, 1, &timeout, nullptr);
         if (result < 0) {
@@ -137,6 +141,32 @@ Acquisition<Listener> Listener::listen(int port) {
         return failure<Listener>(errno);
     listener.port_ = ntohs(address.sin_port);
     return {std::move(listener), Status::complete};
+}
+
+Acquisition<Listener> Listener::listen_until(int port, Deadline deadline, std::stop_token stop) {
+    if (port < 1 || port > 65535)
+        return failure<Listener>(EINVAL);
+
+    auto retry_at = Clock::now();
+    for (;;) {
+        if (stop.stop_requested())
+            return {{}, Status::cancelled};
+        const auto now = Clock::now();
+        if (now >= deadline)
+            return {{}, Status::timeout};
+        if (now < retry_at) {
+            // No descriptor survives a failed listen. Wait only for time or stop.
+            const auto timeout = poll_interval(std::min(retry_at, deadline) - now);
+            if (::ppoll(nullptr, 0, &timeout, nullptr) < 0 && errno != EINTR)
+                return failure<Listener>(errno);
+            continue;
+        }
+
+        auto result = listen(port);
+        if (result.error.value() != EADDRINUSE)
+            return result;
+        retry_at = Clock::now() + 100ms;
+    }
 }
 
 Acquisition<Socket> Listener::accept(Deadline deadline, std::stop_token stop) {

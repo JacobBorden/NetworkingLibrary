@@ -17,6 +17,7 @@
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using namespace Networking::tcp;
@@ -38,11 +39,18 @@ void check(bool ok, const char* name) {
 std::set<int> live;
 int accepted_fd = -1;
 int client_fd = -1;
+int socket_calls = 0;
+bool fail_next_socket = false;
 extern "C" int __real_socket(int, int, int);
 extern "C" int __real_accept4(int, sockaddr*, socklen_t*, int);
 extern "C" int __real_close(int);
 
 extern "C" int __wrap_socket(int domain, int type, int protocol) {
+    ++socket_calls;
+    if (std::exchange(fail_next_socket, false)) {
+        errno = EMFILE;
+        return -1;
+    }
     const int fd = __real_socket(domain, type, protocol);
     if (fd >= 0)
         check(live.insert(fd).second, "unique socket");
@@ -329,7 +337,10 @@ thread_local WaitProbe* probe = nullptr;
 extern "C" int __real_ppoll(pollfd*, nfds_t, const timespec*, const sigset_t*);
 extern "C" int __wrap_ppoll(pollfd* fds, nfds_t count, const timespec* timeout, const sigset_t* mask) {
     if (probe) {
-        check(count == 1 && fds[0].events == probe->events, "wait direction");
+        if (probe->events == 0)
+            check(count == 0 && live.empty(), "no descriptor held between bind attempts");
+        else
+            check(count == 1 && fds[0].events == probe->events, "wait direction");
         check(timeout && timeout->tv_sec == 0 && timeout->tv_nsec > 0
               && timeout->tv_nsec <= 10'000'000, "bounded poll interval");
     }
@@ -355,7 +366,9 @@ auto blocked_operation(short events, Status expected, const char* name, Operatio
             }
         });
     }
-    const auto deadline = expected == Status::timeout ? Clock::now() + 35ms : limit();
+    // Give the listener time to retry more than once under the same deadline.
+    const auto budget = events == 0 ? 235ms : 35ms;
+    const auto deadline = expected == Status::timeout ? Clock::now() + budget : limit();
     probe = &wait;
     auto result = operation(deadline, source.get_token());
     const auto finished = Clock::now();
@@ -487,7 +500,7 @@ void expect_busy_port(int port, const char* name) {
           && !attempt.owner.is_open() && attempt.owner.port() == 0 && live == before, name);
 }
 
-void legacy_handoff(bool server_closes_first) {
+int legacy_handoff(bool server_closes_first) {
     Networking::Server legacy(0, Networking::IPv4, "/dev/null");
     // GetPort() retains the requested port (zero). Read the kernel's choice
     // from the listener observed by the socket wrapper before opening a client.
@@ -517,20 +530,73 @@ void legacy_handoff(bool server_closes_first) {
         client.close();
         check(live.empty(), "legacy active close released owners");
         expect_busy_port(port, "legacy server active close still blocks immediate reuse");
-        return;
+        return port;
     }
 
     client.close();
     check(legacy.Receive(peer).empty(), "legacy server observed client EOF");
     legacy.DisconnectClient(peer);
     check(live.empty(), "legacy passive close released owners");
-    auto replacement = acquire(Listener::listen(port), "handoff after client EOF");
+    return port;
+}
+
+void verify_handoff(Listener replacement, int port) {
     check(replacement.port() == port, "handoff preserved port");
     auto next = acquire(Socket::connect(port, limit()));
     auto accepted = acquire(replacement.accept(limit()));
     exchange_bytes(next, accepted, {std::byte{'A'}, std::byte{}, std::byte{0xff}}, "handoff request");
     exchange_bytes(accepted, next, {std::byte{}, std::byte{'B'}, std::byte{1}}, "handoff response");
     close_from_server(accepted, next);
+}
+
+void recover_after_active_close() {
+    const int port = legacy_handoff(true);
+    const int before = socket_calls;
+    std::stop_source stopped;
+    stopped.request_stop();
+    for (const int invalid : {-1, 0, 65536}) {
+        auto bad = Listener::listen_until(invalid, Clock::now(), stopped.get_token());
+        check(bad.status == Status::error && bad.error.value() == EINVAL && !bad.owner.is_open(),
+              "fixed port required before stop or timeout");
+    }
+    const auto cancelled = Listener::listen_until(port, Clock::now(), stopped.get_token());
+    const auto expired = Listener::listen_until(port, Clock::now());
+    check(cancelled.status == Status::cancelled && !cancelled.error && !cancelled.owner.is_open()
+          && expired.status == Status::timeout && !expired.error && !expired.owner.is_open()
+          && socket_calls == before, "stop and expiry precede socket creation");
+
+    fail_next_socket = true;
+    const auto failed = Listener::listen_until(port, limit());
+    check(failed.status == Status::error && failed.error.value() == EMFILE
+          && !failed.owner.is_open() && socket_calls == before + 1, "propagate non-busy setup failure");
+
+    for (auto status : {Status::timeout, Status::cancelled}) {
+        const int started = socket_calls;
+        const auto result = blocked_operation(0, status, "busy listener retry",
+            [port](Deadline deadline, std::stop_token stop) {
+                return Listener::listen_until(port, deadline, stop);
+            });
+        if (status == Status::timeout)
+            check(socket_calls - started >= 2, "timeout spans multiple bind attempts");
+        check(!result.owner.is_open() && result.owner.port() == 0 && live.empty(),
+              "abandoned retry releases all descriptors");
+    }
+
+    // Let Linux release the actual legacy port. Do not assume a TIME_WAIT duration.
+    const int initial = socket_calls;
+    const auto start = Clock::now();
+    const auto deadline = start + 90s;
+    WaitProbe wait{0};
+    probe = &wait;
+    auto replacement = acquire(Listener::listen_until(port, deadline), "recover after server EOF");
+    probe = nullptr;
+    const auto end = Clock::now();
+    const int attempts = socket_calls - initial;
+    check(wait.idle && attempts >= 2 && end <= deadline + 100ms
+          && (attempts - 1) * 100ms <= end - start, "bounded and paced retries");
+    verify_handoff(std::move(replacement), port);
+    std::cout << "Recovered in " << std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count()
+              << " ms across " << attempts << " attempts\n";
 }
 
 auto fd_count() {
@@ -562,11 +628,19 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--legacy-handoff") {
         for (int iteration = 0; iteration < 100; ++iteration) {
             for (bool server_first : {false, true}) {
-                legacy_handoff(server_first);
+                const int port = legacy_handoff(server_first);
+                if (!server_first)
+                    verify_handoff(acquire(Listener::listen(port), "handoff after client EOF"), port);
                 check(live.empty() && fd_count() == before, "no descriptor growth after legacy handoff");
             }
         }
         std::cout << "PASS 100 legacy handoff pairs: live conflict, client-first reuse, server-first conflict\n";
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--legacy-recovery") {
+        recover_after_active_close();
+        check(live.empty() && fd_count() == before, "no descriptor growth after recovery");
+        std::cout << "PASS legacy server-first recovery, timeout, cancellation and binary exchange\n";
         return 0;
     }
     check(argc == 1, "unexpected argument");

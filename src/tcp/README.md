@@ -83,9 +83,30 @@ owner. The legacy connection must still deliver a NUL byte.
 | Legacy server disconnects, client reads EOF and closes | EADDRINUSE, even with no application socket left open. |
 
 The test checks each socket close and the process descriptor count in both
-cases. A server-side active close can leave the port in TIME_WAIT. Allow for
-a delayed restart in that case. This test measures only immediate reuse and
-does not establish a retry interval or a seamless upgrade guarantee.
+cases. A server-side active close can leave the port in TIME_WAIT.
+
+### Bounded restart after a server-first close
+
+Use `Listener::listen_until(port, deadline, stop_token)` to wait for a fixed
+loopback port (1 through 65535). The one-shot `listen` still returns immediately
+on a conflict and supports port zero. A busy port may belong to another process.
+Waiting does not reserve the port or guarantee a restart.
+
+The first attempt is immediate. Only EADDRINUSE triggers retries. Each failed
+socket closes before the wait. Attempts are spaced at least 100 ms apart to
+limit socket churn. The wait checks for cancellation at most every 10 ms,
+subject to scheduling. Invalid port takes precedence over cancellation, then
+expiry of the original steady-clock deadline. A successful attempt returns
+the listener even if stop arrives during that attempt. Timeout, cancellation
+and other errors return closed owners. Only errors carry an errno.
+
+Run `ctest --test-dir build -R legacy_to_native_recovery --no-tests=error -V`
+for a real server-first close. The test checks invalid input, pre-requested
+stop, expiry, injected socket exhaustion, timeout across retries and stop
+during a wait. It then allows 90 seconds for Linux to release the original
+port and verifies the binary exchange and EOF on that port. This test can
+take about a minute. Its 105-second watchdog is independent of the operation
+deadline. Neither bound specifies a portable TIME_WAIT duration.
 
 The [legacy driver](../../characterization/contract-baseline-v1/run.py) independently
 checks that embedded NUL, all byte values, fragmented reads, short writes and

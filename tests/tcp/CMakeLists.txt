@@ -15,3 +15,6 @@ set_tests_properties(native_loopback_restart PROPERTIES TIMEOUT 30 LABELS native
 
 add_test(NAME legacy_to_native_handoff COMMAND loopback_contract --legacy-handoff)
 set_tests_properties(legacy_to_native_handoff PROPERTIES TIMEOUT 30 LABELS "legacy-characterization;native-loopback")
+
+add_test(NAME legacy_to_native_recovery COMMAND loopback_contract --legacy-recovery)
+set_tests_properties(legacy_to_native_recovery PROPERTIES TIMEOUT 105 LABELS "legacy-characterization;native-loopback")

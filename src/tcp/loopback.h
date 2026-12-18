@@ -66,6 +66,8 @@ class Listener {
 public:
     Listener() = default;
     static Acquisition<Listener> listen(int port = 0);
+    // Retry a busy fixed port under a single deadline. listen() remains one-shot.
+    static Acquisition<Listener> listen_until(int port, Deadline, std::stop_token = {});
     Acquisition<Socket> accept(Deadline, std::stop_token = {});
 
     bool is_open() const noexcept { return fd_.get() >= 0; }
