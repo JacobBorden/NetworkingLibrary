@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.20)
+project(LoopbackConsumer LANGUAGES CXX)
+include(FetchContent)
+include(CTest)
+
+# Use the exact source under test, with the same dependency name as http-server.
+if(OPT_IN)
+    set(NETWORKINGLIBRARY_ENABLE_LOOPBACK ON)
+endif()
+FetchContent_Declare(SERVER SOURCE_DIR "${NETWORKING_SOURCE}")
+FetchContent_MakeAvailable(SERVER)
+
+if(NOT TARGET CLIENT OR NOT TARGET SERVER)
+    message(FATAL_ERROR "Missing legacy targets")
+endif()
+if(TARGET loopback_contract)
+    message(FATAL_ERROR "Embedded build imported the root test suite")
+endif()
+
+if(OPT_IN)
+    if(NOT TARGET networking_loopback)
+        message(FATAL_ERROR "Missing opt-in loopback target")
+    endif()
+    # Both the header path and the upgrade from C++17 must come from the target.
+    set(CMAKE_CXX_STANDARD 17)
+    add_executable(loopback_consumer main.cpp)
+    target_link_libraries(loopback_consumer PRIVATE networking_loopback)
+elseif(TARGET networking_loopback)
+    message(FATAL_ERROR "Embedded builds must opt in to networking_loopback")
+endif()

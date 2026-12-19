@@ -1,0 +1,38 @@
+find_package(Threads REQUIRED)
+add_executable(loopback_contract loopback.cpp)
+target_link_libraries(loopback_contract PRIVATE networking_loopback SERVER Threads::Threads)
+target_link_options(loopback_contract PRIVATE
+    -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=socket -Wl,--wrap=accept4 -Wl,--wrap=close
+    -Wl,--wrap=ppoll)
+add_test(NAME native_loopback_contract COMMAND loopback_contract)
+set_tests_properties(native_loopback_contract PROPERTIES TIMEOUT 90 LABELS native-loopback)
+
+add_test(NAME native_loopback_waits COMMAND loopback_contract --waits)
+set_tests_properties(native_loopback_waits PROPERTIES TIMEOUT 30 LABELS native-loopback)
+
+add_test(NAME native_loopback_restart COMMAND loopback_contract --restart)
+set_tests_properties(native_loopback_restart PROPERTIES TIMEOUT 30 LABELS native-loopback)
+
+add_test(NAME legacy_to_native_handoff COMMAND loopback_contract --legacy-handoff)
+set_tests_properties(legacy_to_native_handoff PROPERTIES TIMEOUT 30 LABELS "legacy-characterization;native-loopback")
+
+add_test(NAME legacy_to_native_recovery COMMAND loopback_contract --legacy-recovery)
+set_tests_properties(legacy_to_native_recovery PROPERTIES TIMEOUT 105 LABELS "legacy-characterization;native-loopback")
+
+# Configure independent parents so a cached opt-in cannot mask the default.
+foreach(mode IN ITEMS default enabled)
+    set(consumer_args --build-target SERVER)
+    if(mode STREQUAL "enabled")
+        set(consumer_args --build-target loopback_consumer
+            --test-command loopback_consumer)
+    endif()
+    add_test(NAME fetchcontent_${mode} COMMAND ${CMAKE_CTEST_COMMAND}
+        --build-and-test "${CMAKE_CURRENT_SOURCE_DIR}/consumer"
+                         "${CMAKE_CURRENT_BINARY_DIR}/consumer-${mode}"
+        --build-generator "${CMAKE_GENERATOR}"
+        --build-options "-DNETWORKING_SOURCE=${CMAKE_SOURCE_DIR}"
+            "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+            "-DCMAKE_BUILD_TYPE=$<CONFIG>" "-DOPT_IN=$<STREQUAL:${mode},enabled>"
+        ${consumer_args})
+    set_tests_properties(fetchcontent_${mode} PROPERTIES TIMEOUT 90 LABELS consumer)
+endforeach()

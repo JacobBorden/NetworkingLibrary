@@ -1,0 +1,145 @@
+# Linux IPv4 loopback candidate
+
+The `networking_loopback` target uses C++20 on Linux with GCC or Clang
+and CMake 3.20 or newer. Top-level builds expose it automatically. It is
+excluded from the default build unless a linked target needs it.
+
+## Using the source from a parent project
+
+Embedded builds provide only CLIENT and SERVER by default. To opt in, set
+the option before the first call that adds the library. This offline example
+assumes an existing executable named `app` and a local checkout at the
+revision you want to test.
+
+```cmake
+include(FetchContent)
+set(NETWORKINGLIBRARY_ENABLE_LOOPBACK ON)
+FetchContent_Declare(SERVER SOURCE_DIR "/absolute/path/to/NetworkingLibrary")
+FetchContent_MakeAvailable(SERVER)
+target_link_libraries(app PRIVATE networking_loopback)
+```
+
+The same option works before `add_subdirectory`. Linking the target supplies
+the include directory and C++20 requirement. Embedded builds keep the root
+test suite out of the parent even with `BUILD_TESTING=ON`. An explicit opt-in
+on an unsupported platform fails at configure time. This source target has
+no installed package or HTTP adapter.
+
+Run `ctest --test-dir build -L consumer --no-tests=error -V` after configuring
+the root tests. Two standalone builds check the default legacy targets and
+an opted-in binary exchange over loopback.
+
+## Connection ownership
+
+Include `tcp/loopback.h` and use `Networking::tcp`. Listen on 127.0.0.1 with
+`Listener::listen()` for an ephemeral port, then pass the owner's `port()` to
+`Socket::connect`. A fixed listener port may be 0 through 65535. Connect requires
+1 through 65535. A successful listen, connect or accept returns a move-only owner
+and `Status::complete`. Other outcomes return a closed owner. Closing a listener
+leaves accepted sockets open. Moving transfers sole ownership, and closing twice
+is safe. Serialize all operations, moves and closes for each owner.
+
+## Byte results
+
+Supply a byte span and a single absolute steady-clock deadline. The caller owns
+storage and chooses the message size. No operation adds a terminator or resizes
+storage. Only the first `bytes` of a receive span hold newly received data.
+
+| Result | Meaning |
+| --- | --- |
+| complete | An empty span or the whole send_all or receive_exact span transferred |
+| progress | send_some or receive_some transferred a positive count, possibly the whole span |
+| eof | An orderly peer close ended a receive |
+| timeout | The deadline was reached |
+| cancelled | The supplied stop token requested cancellation |
+| error | The error field holds the native errno or EIO for a zero-length result on a nonempty send |
+
+Each result includes all bytes committed by this operation. EOF, failure, timeout
+and cancellation leave the descriptor owned by the caller. Its peer may have
+disconnected. A partial send cannot be rolled back. The caller decides whether
+to resume at the returned offset or close.
+
+Empty spans complete first. For nonempty transfers, invalid ownership precedes
+stop, then expiry, then the next nonblocking attempt. A completed attempt wins
+over a later stop. Sleeps in ppoll are capped at 10 ms and the remaining time.
+Scheduling may delay wakeup. The [status policy](../../characterization/status-policy-v1/POLICY.md)
+describes how retries preserve progress.
+
+## Comparison
+
+Run a top-level Debug or Release build with BUILD_TESTING enabled, then
+`ctest --test-dir build --no-tests=error -V`. `native_loopback_contract` repeats 100 times
+under a CTest watchdog. It checks both directions, real transfers larger than
+socket buffers, forced short calls and interruption, terminal outcomes and
+descriptor cleanup. Linker wrappers limit real transfers or inject specific
+errors. The large transfers run without injected faults.
+
+Run `ctest --test-dir build -R native_loopback_waits --no-tests=error -V` for
+ten rounds of in-flight cancellation and timeout on accept, connect, receive
+and send. A full Linux accept queue keeps connect pending. A peer that stops
+reading creates send backpressure. Each case must observe a real idle
+`ppoll` before returning. For cancellation a second thread requests stop
+after that observation, leaving all socket operations on the calling thread.
+The test allows 100 ms from the stop request or absolute deadline, with a
+30-second CTest watchdog. It checks the received prefix, drains the reported
+send count through EOF, and verifies descriptor cleanup after each group.
+
+Run `ctest --test-dir build -R native_loopback_restart --no-tests=error -V`
+to exercise serialized listener restart on Linux. Cancel a waiting accept and
+wait for it to return before closing the listener. Existing connections retain
+their owners. Both the original and replacement listeners set SO_REUSEADDR
+before binding. The test reopens the same loopback port with an accepted
+connection still active and again after server-initiated closes and peer EOF.
+It checks binary requests and responses on all three connections, verifies
+that a closed listener cannot accept or close through a reused descriptor,
+and checks cleanup after each of 100 rounds under a 30-second watchdog.
+This test covers replacement of this library's loopback listeners only.
+
+## Handoff from the legacy Linux server
+
+Run `ctest --test-dir build -R legacy_to_native_handoff --no-tests=error -V`
+for 100 paired trials under a 30-second watchdog. The legacy `Server` binds
+127.0.0.1 without SO_REUSEADDR. After `Shutdown()` closes its listener, a
+live accepted connection still blocks the candidate from binding the port.
+`Listener::listen(port)` must return `Status::error`, EADDRINUSE and a closed
+owner. The legacy connection must still deliver a NUL byte.
+
+| Close order after the failed bind | Immediate retry on the same port |
+| --- | --- |
+| Client closes, legacy server reads EOF and disconnects | Success. A new client and the candidate exchange binary requests and responses and observe orderly EOF. |
+| Legacy server disconnects, client reads EOF and closes | EADDRINUSE, even with no application socket left open. |
+
+The test checks each socket close and the process descriptor count in both
+cases. A server-side active close can leave the port in TIME_WAIT.
+
+### Bounded restart after a server-first close
+
+Use `Listener::listen_until(port, deadline, stop_token)` to wait for a fixed
+loopback port (1 through 65535). The one-shot `listen` still returns immediately
+on a conflict and supports port zero. A busy port may belong to another process.
+Waiting does not reserve the port or guarantee a restart.
+
+The first attempt is immediate. Only EADDRINUSE triggers retries. Each failed
+socket closes before the wait. Attempts are spaced at least 100 ms apart to
+limit socket churn. The wait checks for cancellation at most every 10 ms,
+subject to scheduling. Invalid port takes precedence over cancellation, then
+expiry of the original steady-clock deadline. A successful attempt returns
+the listener even if stop arrives during that attempt. Timeout, cancellation
+and other errors return closed owners. Only errors carry an errno.
+
+Run `ctest --test-dir build -R legacy_to_native_recovery --no-tests=error -V`
+for a real server-first close. The test checks invalid input, pre-requested
+stop, expiry, injected socket exhaustion, timeout across retries and stop
+during a wait. It then allows 90 seconds for Linux to release the original
+port and verifies the binary exchange and EOF on that port. This test can
+take about a minute. Its 105-second watchdog is independent of the operation
+deadline. Neither bound specifies a portable TIME_WAIT duration.
+
+The [legacy driver](../../characterization/contract-baseline-v1/run.py) independently
+checks that embedded NUL, all byte values, fragmented reads, short writes and
+negative receive handling still fail its proposed contract. All five must pass
+on the new path. Legacy implementation details such as process exit during a
+bind retry are outside the replacement contract.
+
+This slice covers serialized Linux loopback only. Concurrent shutdown, Windows,
+packaging and http-server integration still require separate qualification.
