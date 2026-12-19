@@ -18,3 +18,21 @@ set_tests_properties(legacy_to_native_handoff PROPERTIES TIMEOUT 30 LABELS "lega
 
 add_test(NAME legacy_to_native_recovery COMMAND loopback_contract --legacy-recovery)
 set_tests_properties(legacy_to_native_recovery PROPERTIES TIMEOUT 105 LABELS "legacy-characterization;native-loopback")
+
+# Configure independent parents so a cached opt-in cannot mask the default.
+foreach(mode IN ITEMS default enabled)
+    set(consumer_args --build-target SERVER)
+    if(mode STREQUAL "enabled")
+        set(consumer_args --build-target loopback_consumer
+            --test-command loopback_consumer)
+    endif()
+    add_test(NAME fetchcontent_${mode} COMMAND ${CMAKE_CTEST_COMMAND}
+        --build-and-test "${CMAKE_CURRENT_SOURCE_DIR}/consumer"
+                         "${CMAKE_CURRENT_BINARY_DIR}/consumer-${mode}"
+        --build-generator "${CMAKE_GENERATOR}"
+        --build-options "-DNETWORKING_SOURCE=${CMAKE_SOURCE_DIR}"
+            "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+            "-DCMAKE_BUILD_TYPE=$<CONFIG>" "-DOPT_IN=$<STREQUAL:${mode},enabled>"
+        ${consumer_args})
+    set_tests_properties(fetchcontent_${mode} PROPERTIES TIMEOUT 90 LABELS consumer)
+endforeach()

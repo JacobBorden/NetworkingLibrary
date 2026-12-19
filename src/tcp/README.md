@@ -1,8 +1,35 @@
 # Linux IPv4 loopback candidate
 
-The top-level `networking_loopback` target uses C++20 on Linux with GCC or Clang
-and CMake 3.20 or newer. It is excluded from the default build unless needed by
-the root tests. The legacy CLIENT and SERVER APIs and embedded builds are unchanged.
+The `networking_loopback` target uses C++20 on Linux with GCC or Clang
+and CMake 3.20 or newer. Top-level builds expose it automatically. It is
+excluded from the default build unless a linked target needs it.
+
+## Using the source from a parent project
+
+Embedded builds provide only CLIENT and SERVER by default. To opt in, set
+the option before the first call that adds the library. This offline example
+assumes an existing executable named `app` and a local checkout at the
+revision you want to test.
+
+```cmake
+include(FetchContent)
+set(NETWORKINGLIBRARY_ENABLE_LOOPBACK ON)
+FetchContent_Declare(SERVER SOURCE_DIR "/absolute/path/to/NetworkingLibrary")
+FetchContent_MakeAvailable(SERVER)
+target_link_libraries(app PRIVATE networking_loopback)
+```
+
+The same option works before `add_subdirectory`. Linking the target supplies
+the include directory and C++20 requirement. Embedded builds keep the root
+test suite out of the parent even with `BUILD_TESTING=ON`. An explicit opt-in
+on an unsupported platform fails at configure time. This source target has
+no installed package or HTTP adapter.
+
+Run `ctest --test-dir build -L consumer --no-tests=error -V` after configuring
+the root tests. Two standalone builds check the default legacy targets and
+an opted-in binary exchange over loopback.
+
+## Connection ownership
 
 Include `tcp/loopback.h` and use `Networking::tcp`. Listen on 127.0.0.1 with
 `Listener::listen()` for an ephemeral port, then pass the owner's `port()` to
