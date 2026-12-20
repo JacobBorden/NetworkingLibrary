@@ -84,6 +84,19 @@ The test allows 100 ms from the stop request or absolute deadline, with a
 30-second CTest watchdog. It checks the received prefix, drains the reported
 send count through EOF, and verifies descriptor cleanup after each group.
 
+Run `ctest --test-dir build -R native_loopback_resume --no-tests=error -V`
+to check resumption on the same connection after timeout or cancellation.
+For each operation, retry only `span.subspan(result.bytes)` with a new
+deadline and a token that has not been stopped. The count is relative to
+the span passed to that call. A send count includes bytes queued locally
+that the peer may still need to read.
+
+In each trial a receive stops after 513 bytes. Sending the remaining data
+then stalls under backpressure. Both peers resume from their own offsets
+under one new three-second deadline. The test requires the exact 4 MiB
+plus one byte, immediate EOF on the next read after client close, and no
+descriptor growth. It runs ten trials per outcome under a 90-second watchdog.
+
 Run `ctest --test-dir build -R native_loopback_restart --no-tests=error -V`
 to exercise serialized listener restart on Linux. Cancel a waiting accept and
 wait for it to return before closing the listener. Existing connections retain

@@ -409,6 +409,12 @@ void blocked_setup(Status expected) {
     exchange_bytes(queued, peer, {std::byte{42}}, "queued connection survives");
 }
 
+void limit_buffers(int cap) {
+    check(::setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &cap, sizeof(cap)) == 0
+          && ::setsockopt(accepted_fd, SOL_SOCKET, SO_RCVBUF, &cap, sizeof(cap)) == 0,
+          "limit buffers for backpressure");
+}
+
 void blocked_transfers(Status expected) {
     Pair p;
     const Bytes prefix{std::byte{42}, std::byte{}};
@@ -422,10 +428,7 @@ void blocked_transfers(Status expected) {
           && buffer.back() == std::byte{99} && p.server.is_open(), "receive preserves prefix and owner");
 
     // Withhold reads and cap both ends so a real send stalls after progress.
-    const int cap = 32 * 1024;
-    check(::setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &cap, sizeof(cap)) == 0
-          && ::setsockopt(accepted_fd, SOL_SOCKET, SO_RCVBUF, &cap, sizeof(cap)) == 0,
-          "limit buffers for backpressure");
+    limit_buffers(32 * 1024);
     const auto& data = large_payload();
     const auto sent = blocked_operation(POLLOUT, expected, "backpressured send",
         [&](Deadline deadline, std::stop_token stop) {
@@ -438,6 +441,46 @@ void blocked_transfers(Status expected) {
     check(matches(p.server.receive_exact(received, limit()), sent.bytes, Status::eof)
           && std::equal(data.begin(), data.begin() + sent.bytes, received.begin()),
           "delivered bytes match committed send prefix");
+}
+
+// Interrupt both sides of one message. The receive offset counts from the
+// start, while the interrupted send counts only bytes after the first chunk.
+void resume_transfers(Status expected) {
+    Pair p;
+    limit_buffers(128 * 1024);
+    const auto data = std::span(large_payload());
+    constexpr size_t first = 513;
+    Bytes received(data.size(), std::byte{0xff});
+    check(matches(p.client.send_all(data.first(first), limit()), first), "send initial chunk");
+    const auto read = blocked_operation(POLLIN, expected, "interrupt receive",
+        [&](Deadline deadline, std::stop_token stop) {
+            return p.server.receive_exact(received, deadline, stop);
+        });
+    check(read.bytes == first && p.server.is_open()
+          && std::equal(data.begin(), data.begin() + first, received.begin()),
+          "receive offset and prefix before resume");
+
+    const auto rest = data.subspan(first);
+    const auto sent = blocked_operation(POLLOUT, expected, "interrupt send",
+        [&](Deadline deadline, std::stop_token stop) {
+            return p.client.send_all(rest, deadline, stop);
+        });
+    check(sent.bytes > 0 && sent.bytes < rest.size() && p.client.is_open(),
+          "send offset before resume");
+
+    // Resume each owner with a fresh budget and no outstanding stop request.
+    const auto deadline = limit();
+    const auto unread = std::span(received).subspan(read.bytes);
+    const auto unsent = rest.subspan(sent.bytes);
+    std::jthread reader([&] {
+        check(matches(p.server.receive_exact(unread, deadline), unread.size()), "resume receive");
+    });
+    check(matches(p.client.send_all(unsent, deadline), unsent.size()), "resume send");
+    reader.join();
+    check(std::equal(data.begin(), data.end(), received.begin()), "resumed message matches");
+    p.client.close();
+    std::array<std::byte, 1> extra{};
+    check(matches(p.server.receive_some(extra, deadline), 0, Status::eof), "no trailing bytes after resume");
 }
 
 void close_from_server(Socket& server, Socket& client) {
@@ -615,6 +658,16 @@ int main(int argc, char** argv) {
             }
         }
         std::cout << "PASS 10 rounds of blocked accept, connect, receive and send cancellation and timeout\n";
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--resume") {
+        for (int iteration = 0; iteration < 10; ++iteration) {
+            for (auto status : {Status::cancelled, Status::timeout}) {
+                resume_transfers(status);
+                check(live.empty() && fd_count() == before, "no descriptor growth after resume");
+            }
+        }
+        std::cout << "PASS 10 rounds of partial receive and send resumption after cancellation and timeout\n";
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--restart") {
