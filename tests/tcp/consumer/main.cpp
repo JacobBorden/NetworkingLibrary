@@ -41,5 +41,5 @@ int main() {
         std::puts("binary exchange failed");
         return 1;
     }
-    std::puts("FetchContent loopback binary exchange passed");
+    std::puts("Loopback binary exchange passed");
 }

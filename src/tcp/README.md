@@ -2,7 +2,9 @@
 
 The `networking_loopback` target uses C++20 on Linux with GCC or Clang
 and CMake 3.20 or newer. Top-level builds expose it automatically. It is
-excluded from the default build unless a linked target needs it.
+excluded from the default build unless a linked target needs it or installation
+is enabled. `NetworkingLibrary::loopback` names the same target in source builds
+and in the installed package.
 
 ## Using the source from a parent project
 
@@ -22,12 +24,41 @@ target_link_libraries(app PRIVATE networking_loopback)
 The same option works before `add_subdirectory`. Linking the target supplies
 the include directory and C++20 requirement. Embedded builds keep the root
 test suite out of the parent even with `BUILD_TESTING=ON`. An explicit opt-in
-on an unsupported platform fails at configure time. This source target has
-no installed package or HTTP adapter.
+on an unsupported platform fails at configure time.
 
-Run `ctest --test-dir build -L consumer --no-tests=error -V` after configuring
-the root tests. Two standalone builds check the default legacy targets and
-an opted-in binary exchange over loopback.
+## Testing a local installation
+
+Use a clean, revision-specific prefix for each Linux candidate. From the
+repository root, build and install the static loopback library and its public
+header with the standalone opt-in.
+
+```sh
+prefix="$PWD/build/$(git rev-parse HEAD)/prefix"
+cmake -S . -B build/package -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_TESTING=OFF -DNETWORKINGLIBRARY_INSTALL_LOOPBACK=ON
+cmake --build build/package
+cmake --install build/package --prefix "$prefix"
+```
+
+Configure a separate CMake project with `-DCMAKE_PREFIX_PATH="$prefix"`.
+After defining its executable, link the imported target to get the header
+path and C++20 requirement.
+
+```cmake
+find_package(NetworkingLibrary CONFIG REQUIRED)
+target_link_libraries(app PRIVATE NetworkingLibrary::loopback)
+```
+
+Run `ctest --test-dir build -L consumer --no-tests=error -V` in a test-enabled
+root build. Alongside the two FetchContent cases, `installed_loopback` moves
+a fresh install, restricts package discovery to its new prefix and builds a
+C++17 consumer that relies on the target to select C++20. It checks
+`00 ff 41` in both directions on 127.0.0.1 under one three-second deadline.
+
+This experimental package has no release version or ABI guarantee. It omits
+CLIENT, SERVER and HTTP adapters. For rollback, rebuild the source integration
+at `e11d6c4b58aa7e4900fe895f66e5cd5ee415a513` with the FetchContent example
+above. That revision has no install rules.
 
 ## Connection ownership
 

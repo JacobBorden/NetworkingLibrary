@@ -39,3 +39,9 @@ foreach(mode IN ITEMS default enabled)
         ${consumer_args})
     set_tests_properties(fetchcontent_${mode} PROPERTIES TIMEOUT 90 LABELS consumer)
 endforeach()
+
+add_test(NAME installed_loopback COMMAND "${CMAKE_COMMAND}"
+    "-DSOURCE=${CMAKE_SOURCE_DIR}" "-DGENERATOR=${CMAKE_GENERATOR}"
+    "-DCOMPILER=${CMAKE_CXX_COMPILER}" "-DCONFIG=$<CONFIG>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/installed/run.cmake")
+set_tests_properties(installed_loopback PROPERTIES TIMEOUT 90 LABELS consumer)
