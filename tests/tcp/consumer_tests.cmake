@@ -20,3 +20,15 @@ function(add_readme_consumer target)
     file(WRITE "${source}" "${program}\n")
     add_executable(${target} "${source}")
 endfunction()
+
+function(add_consumer_tests example library)
+    add_readme_consumer(${example})
+    target_link_libraries(${example} PRIVATE ${library})
+    add_test(NAME readme_example COMMAND ${example})
+
+    # The byte contract must still run if the example is simplified.
+    add_executable(binary_exchange "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/binary_exchange.cpp")
+    target_link_libraries(binary_exchange PRIVATE ${library})
+    add_test(NAME binary_exchange COMMAND binary_exchange)
+    add_custom_target(consumer_checks DEPENDS ${example} binary_exchange)
+endfunction()

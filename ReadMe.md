@@ -93,6 +93,7 @@ cmake --build build --target example
 
 The library's `fetchcontent_enabled` and `installed_loopback` tests compile
 the C++ block above and run it against the source and relocated package.
+Both also run a separate test that checks all 256 byte values in each direction.
 See the [loopback contract](src/tcp/README.md) for FetchContent and install
 instructions, status codes, cancellation and restart behavior. This candidate
 does not provide remote listeners, IPv6, UDP, file helpers or Windows support.

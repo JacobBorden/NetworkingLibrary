@@ -26,8 +26,8 @@ set_tests_properties(legacy_to_native_recovery PROPERTIES TIMEOUT 105 LABELS "le
 foreach(mode IN ITEMS default enabled)
     set(consumer_args --build-target SERVER)
     if(mode STREQUAL "enabled")
-        set(consumer_args --build-target loopback_consumer
-            --test-command loopback_consumer)
+        set(consumer_args --build-target consumer_checks
+            --test-command "${CMAKE_CTEST_COMMAND}" -C "$<CONFIG>" --no-tests=error -V)
     endif()
     add_test(NAME fetchcontent_${mode} COMMAND ${CMAKE_CTEST_COMMAND}
         --build-and-test "${CMAKE_CURRENT_SOURCE_DIR}/consumer"
