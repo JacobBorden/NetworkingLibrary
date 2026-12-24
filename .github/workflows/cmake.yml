@@ -25,3 +25,22 @@ jobs:
         run: cmake --build build --config "$BUILD_TYPE"
       - name: Test
         run: ctest --test-dir build -C "$BUILD_TYPE" --output-on-failure --no-tests=error
+  sanitizers:
+    name: Linux loopback (ASan + UBSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      CXX: g++
+      CXXFLAGS: -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure instrumented Debug build
+        run: cmake -S . -B "$RUNNER_TEMP/loopback" -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Debug
+      - name: Build native loopback tests and dependencies
+        run: cmake --build "$RUNNER_TEMP/loopback" --target loopback_contract --parallel 2
+      - name: Check transfers, deadlines and socket lifetimes
+        run: ctest --test-dir "$RUNNER_TEMP/loopback" -L '^native-loopback$' --no-tests=error --output-on-failure
