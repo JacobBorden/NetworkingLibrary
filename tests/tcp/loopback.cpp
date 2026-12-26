@@ -64,10 +64,57 @@ extern "C" int __wrap_accept4(int listener, sockaddr* addr, socklen_t* size, int
     return accepted_fd = fd;
 }
 
+// Inject one failure on the test thread, leaving earlier setup calls real.
+enum class SetupStep { reuse, bind, listen, name };
+struct SetupFailure {
+    SetupStep step;
+    int error;
+    const char* name;
+    int fd = -1;
+};
+thread_local SetupFailure* setup_failure = nullptr;
+
+bool fail_setup(SetupStep step, int fd) {
+    if (!setup_failure)
+        return false;
+    check(setup_failure->fd == -1, "setup stopped at first error");
+    if (step != setup_failure->step)
+        return false;
+    check(live.contains(fd), "setup on live socket");
+    setup_failure->fd = fd;
+    errno = setup_failure->error;
+    return true;
+}
+
+extern "C" int __real_setsockopt(int, int, int, const void*, socklen_t);
+extern "C" int __real_bind(int, const sockaddr*, socklen_t);
+extern "C" int __real_listen(int, int);
+extern "C" int __real_getsockname(int, sockaddr*, socklen_t*);
+
+extern "C" int __wrap_setsockopt(int fd, int level, int option, const void* value, socklen_t size) {
+    if (level == SOL_SOCKET && option == SO_REUSEADDR && fail_setup(SetupStep::reuse, fd))
+        return -1;
+    return __real_setsockopt(fd, level, option, value, size);
+}
+
+extern "C" int __wrap_bind(int fd, const sockaddr* address, socklen_t size) {
+    return fail_setup(SetupStep::bind, fd) ? -1 : __real_bind(fd, address, size);
+}
+
+extern "C" int __wrap_listen(int fd, int backlog) {
+    return fail_setup(SetupStep::listen, fd) ? -1 : __real_listen(fd, backlog);
+}
+
+extern "C" int __wrap_getsockname(int fd, sockaddr* address, socklen_t* size) {
+    return fail_setup(SetupStep::name, fd) ? -1 : __real_getsockname(fd, address, size);
+}
+
 extern "C" int __wrap_close(int fd) {
     check(live.erase(fd) == 1, "exactly one close");
     const int result = __real_close(fd);
     check(result == 0, "close succeeded");
+    if (setup_failure && setup_failure->fd == fd)
+        errno = EIO; // Cleanup must not replace the original setup error.
     return result;
 }
 
@@ -490,6 +537,28 @@ void close_from_server(Socket& server, Socket& client) {
     client.close();
 }
 
+void failed_listener_setup(SetupFailure failure) {
+    const auto before = socket_calls;
+    setup_failure = &failure;
+    auto result = Listener::listen();
+    setup_failure = nullptr;
+    const std::error_code expected(failure.error, std::generic_category());
+    check(failure.fd >= 0 && result.status == Status::error && result.error == expected, failure.name);
+    check(socket_calls == before + 1 && live.empty(),
+          "failed setup released its only socket before returning");
+    check(!result.owner.is_open() && result.owner.port() == 0, "failed setup returned closed listener");
+
+    auto listener = acquire(Listener::listen(), "listen after setup failure");
+    check(client_fd == failure.fd, "next listener reused failed descriptor");
+    result.owner.close();
+    auto client = acquire(Socket::connect(listener.port(), limit()));
+    auto server = acquire(listener.accept(limit()));
+    const Bytes data{std::byte{}, std::byte{0xff}, std::byte{'A'}};
+    exchange_bytes(client, server, data, "request after setup failure");
+    exchange_bytes(server, client, data, "reply after setup failure");
+    close_from_server(server, client);
+}
+
 void restart_listener() {
     auto original = acquire(Listener::listen());
     const int port = original.port();
@@ -649,6 +718,22 @@ auto fd_count() {
 
 int main(int argc, char** argv) {
     const auto before = fd_count();
+    if (argc == 2 && std::string_view(argv[1]) == "--setup") {
+        constexpr SetupFailure failures[] = {
+            {SetupStep::reuse, ENOPROTOOPT, "SO_REUSEADDR failure"},
+            {SetupStep::bind, EACCES, "bind failure"},
+            {SetupStep::listen, EOPNOTSUPP, "listen failure"},
+            {SetupStep::name, ENOBUFS, "getsockname failure"}
+        };
+        for (int iteration = 0; iteration < 100; ++iteration) {
+            for (auto failure : failures) {
+                failed_listener_setup(failure);
+                check(live.empty() && fd_count() == before, "no descriptor growth after failed setup");
+            }
+        }
+        std::cout << "PASS 100 rounds of listener failure and recovery at all four setup stages\n";
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--waits") {
         for (int iteration = 0; iteration < 10; ++iteration) {
             for (auto status : {Status::cancelled, Status::timeout}) {

@@ -105,6 +105,15 @@ socket buffers, forced short calls and interruption, terminal outcomes and
 descriptor cleanup. Linker wrappers limit real transfers or inject specific
 errors. The large transfers run without injected faults.
 
+Run `ctest --test-dir build -R native_loopback_setup --no-tests=error -V`
+to check listener setup failures. In each of 100 rounds, linker wrappers fail
+SO_REUSEADDR, bind, listen and getsockname separately. Earlier calls use real
+loopback sockets. Cleanup must close the socket exactly once before returning
+a closed owner with port zero and the original error, even when close changes
+errno. After each failure a new listener reuses that descriptor, exchanges
+binary data both ways and returns the process descriptor count to baseline.
+The test has a 30-second watchdog.
+
 Run `ctest --test-dir build -R native_loopback_waits --no-tests=error -V` for
 ten rounds of in-flight cancellation and timeout on accept, connect, receive
 and send. A full Linux accept queue keeps connect pending. A peer that stops

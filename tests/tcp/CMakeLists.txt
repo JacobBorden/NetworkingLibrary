@@ -3,9 +3,12 @@ add_executable(loopback_contract loopback.cpp)
 target_link_libraries(loopback_contract PRIVATE networking_loopback SERVER Threads::Threads)
 target_link_options(loopback_contract PRIVATE
     -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=socket -Wl,--wrap=accept4 -Wl,--wrap=close
-    -Wl,--wrap=ppoll)
+    -Wl,--wrap=ppoll -Wl,--wrap=setsockopt -Wl,--wrap=bind -Wl,--wrap=listen -Wl,--wrap=getsockname)
 add_test(NAME native_loopback_contract COMMAND loopback_contract)
 set_tests_properties(native_loopback_contract PROPERTIES TIMEOUT 90 LABELS native-loopback)
+
+add_test(NAME native_loopback_setup COMMAND loopback_contract --setup)
+set_tests_properties(native_loopback_setup PROPERTIES TIMEOUT 30 LABELS native-loopback)
 
 add_test(NAME native_loopback_waits COMMAND loopback_contract --waits)
 set_tests_properties(native_loopback_waits PROPERTIES TIMEOUT 30 LABELS native-loopback)
