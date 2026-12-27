@@ -65,7 +65,7 @@ extern "C" int __wrap_accept4(int listener, sockaddr* addr, socklen_t* size, int
 }
 
 // Inject one failure on the test thread, leaving earlier setup calls real.
-enum class SetupStep { reuse, bind, listen, name };
+enum class SetupStep { reuse, bind, listen, name, connect, poll, query, pending_error };
 struct SetupFailure {
     SetupStep step;
     int error;
@@ -107,6 +107,35 @@ extern "C" int __wrap_listen(int fd, int backlog) {
 
 extern "C" int __wrap_getsockname(int fd, sockaddr* address, socklen_t* size) {
     return fail_setup(SetupStep::name, fd) ? -1 : __real_getsockname(fd, address, size);
+}
+
+extern "C" int __real_connect(int, const sockaddr*, socklen_t);
+extern "C" int __real_getsockopt(int, int, int, void*, socklen_t*);
+
+extern "C" int __wrap_connect(int fd, const sockaddr* address, socklen_t size) {
+    if (fail_setup(SetupStep::connect, fd))
+        return -1;
+    const int result = __real_connect(fd, address, size);
+    if (setup_failure && result == 0) {
+        // Exercise the pending path even on immediate loopback success.
+        errno = EINPROGRESS;
+        return -1;
+    }
+    return result;
+}
+
+extern "C" int __wrap_getsockopt(int fd, int level, int option, void* value, socklen_t* size) {
+    if (setup_failure) {
+        check(level == SOL_SOCKET && option == SO_ERROR && *size == sizeof(int), "connect status query");
+        if (fail_setup(SetupStep::query, fd))
+            return -1;
+        if (fail_setup(SetupStep::pending_error, fd)) {
+            *static_cast<int*>(value) = setup_failure->error;
+            errno = EINVAL; // A successful query reports the connection error through its output.
+            return 0;
+        }
+    }
+    return __real_getsockopt(fd, level, option, value, size);
 }
 
 extern "C" int __wrap_close(int fd) {
@@ -392,6 +421,11 @@ extern "C" int __wrap_ppoll(pollfd* fds, nfds_t count, const timespec* timeout, 
               && timeout->tv_nsec <= 10'000'000, "bounded poll interval");
     }
     const int result = __real_ppoll(fds, count, timeout, mask);
+    if (setup_failure && result > 0) {
+        check(count == 1 && fds[0].events == POLLOUT, "connect wait direction");
+        if (fail_setup(SetupStep::poll, fds[0].fd))
+            return -1;
+    }
     if (probe && !probe->idle && result == 0) {
         probe->idle = true;
         probe->blocked.release();
@@ -556,6 +590,34 @@ void failed_listener_setup(SetupFailure failure) {
     const Bytes data{std::byte{}, std::byte{0xff}, std::byte{'A'}};
     exchange_bytes(client, server, data, "request after setup failure");
     exchange_bytes(server, client, data, "reply after setup failure");
+    close_from_server(server, client);
+}
+
+void failed_client_setup(SetupFailure failure) {
+    auto listener = acquire(Listener::listen());
+    const auto before = socket_calls;
+    setup_failure = &failure;
+    auto result = Socket::connect(listener.port(), limit());
+    setup_failure = nullptr;
+    const std::error_code expected(failure.error, std::generic_category());
+    check(failure.fd == client_fd && failure.fd >= 0 && result.status == Status::error &&
+          result.error == expected && !result.owner.is_open(), failure.name);
+    check(socket_calls == before + 1 && !live.contains(failure.fd) && live.size() == 1,
+          "failed connect released only the client before returning");
+
+    // Later faults occur after a real handshake. Drain that peer before retrying.
+    if (failure.step != SetupStep::connect) {
+        auto peer = acquire(listener.accept(limit()), "accept abandoned connection");
+        std::array<std::byte, 1> byte{};
+        check(matches(peer.receive_some(byte, limit()), 0, Status::eof), "failed client delivered EOF");
+    }
+    auto client = acquire(Socket::connect(listener.port(), limit()), "retry on same listener");
+    check(client_fd == failure.fd, "new client reused failed descriptor");
+    result.owner.close();
+    auto server = acquire(listener.accept(limit()));
+    const Bytes data{std::byte{}, std::byte{0xff}, std::byte{'A'}};
+    exchange_bytes(client, server, data, "request after failed connect");
+    exchange_bytes(server, client, data, "reply after failed connect");
     close_from_server(server, client);
 }
 
@@ -732,6 +794,22 @@ int main(int argc, char** argv) {
             }
         }
         std::cout << "PASS 100 rounds of listener failure and recovery at all four setup stages\n";
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--connect") {
+        constexpr SetupFailure failures[] = {
+            {SetupStep::connect, ENETUNREACH, "immediate connect failure"},
+            {SetupStep::poll, ENOMEM, "connect readiness failure"},
+            {SetupStep::query, ENOPROTOOPT, "getsockopt failure"},
+            {SetupStep::pending_error, ECONNREFUSED, "pending SO_ERROR"}
+        };
+        for (int iteration = 0; iteration < 100; ++iteration) {
+            for (auto failure : failures) {
+                failed_client_setup(failure);
+                check(live.empty() && fd_count() == before, "no descriptor growth after failed connect");
+            }
+        }
+        std::cout << "PASS 100 rounds of client recovery after connect, poll, query and SO_ERROR failures\n";
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--waits") {

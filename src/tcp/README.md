@@ -114,6 +114,17 @@ errno. After each failure a new listener reuses that descriptor, exchanges
 binary data both ways and returns the process descriptor count to baseline.
 The test has a 30-second watchdog.
 
+Run `ctest --test-dir build -R native_loopback_connect --no-tests=error -V`
+for 100 rounds of client setup failures under a 30-second watchdog. The test
+injects an immediate `connect` error, a `ppoll` failure after real readiness,
+a failed `getsockopt` call and a successful query with a nonzero `SO_ERROR`.
+In the last case the pending socket error takes precedence over `errno`.
+Each failed attempt must preserve its error and close the client exactly once
+before returning a closed owner. For the three failures after a real handshake,
+the server must observe EOF. A new client then reuses the descriptor on the
+same listener, exchanges binary data both ways and observes EOF. Each case
+checks that the descriptor count returns to baseline.
+
 Run `ctest --test-dir build -R native_loopback_waits --no-tests=error -V` for
 ten rounds of in-flight cancellation and timeout on accept, connect, receive
 and send. A full Linux accept queue keeps connect pending. A peer that stops
