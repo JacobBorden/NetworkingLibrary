@@ -125,6 +125,16 @@ the server must observe EOF. A new client then reuses the descriptor on the
 same listener, exchanges binary data both ways and observes EOF. Each case
 checks that the descriptor count returns to baseline.
 
+Run `ctest --test-dir build -R native_loopback_accept --no-tests=error -V`
+to check recovery with a real client and binary request already queued.
+The test injects EMFILE or EINTR at `accept4`. Two more cases force EAGAIN
+at `accept4` and inject ENOMEM or EINTR after `ppoll` observes read readiness.
+EINTR must retry within the original call. EMFILE and ENOMEM must return
+the original error and a closed socket without consuming the connection.
+The caller retries on the same listener with the original deadline. All four
+cases require the queued bytes, a binary reply and EOF. The test checks for
+descriptor growth after each of 100 rounds under a 30-second watchdog.
+
 Run `ctest --test-dir build -R native_loopback_waits --no-tests=error -V` for
 ten rounds of in-flight cancellation and timeout on accept, connect, receive
 and send. A full Linux accept queue keeps connect pending. A peer that stops

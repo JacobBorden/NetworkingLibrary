@@ -57,7 +57,20 @@ extern "C" int __wrap_socket(int domain, int type, int protocol) {
     return client_fd = fd;
 }
 
+// Force a single accept error or route a queued connection through ppoll.
+struct AcceptFault {
+    int listener;
+    int accept_error;
+    int poll_error;
+};
+thread_local AcceptFault* accept_fault = nullptr;
+
 extern "C" int __wrap_accept4(int listener, sockaddr* addr, socklen_t* size, int flags) {
+    if (accept_fault && accept_fault->accept_error) {
+        check(listener == accept_fault->listener, "accept on original listener");
+        errno = std::exchange(accept_fault->accept_error, 0);
+        return -1;
+    }
     const int fd = __real_accept4(listener, addr, size, flags);
     if (fd >= 0)
         check(live.insert(fd).second, "unique accepted socket");
@@ -421,6 +434,12 @@ extern "C" int __wrap_ppoll(pollfd* fds, nfds_t count, const timespec* timeout, 
               && timeout->tv_nsec <= 10'000'000, "bounded poll interval");
     }
     const int result = __real_ppoll(fds, count, timeout, mask);
+    if (accept_fault && accept_fault->poll_error && result > 0) {
+        check(count == 1 && fds[0].fd == accept_fault->listener &&
+              fds[0].events == POLLIN && (fds[0].revents & POLLIN), "queued client ready");
+        errno = std::exchange(accept_fault->poll_error, 0);
+        return -1;
+    }
     if (setup_failure && result > 0) {
         check(count == 1 && fds[0].events == POLLOUT, "connect wait direction");
         if (fail_setup(SetupStep::poll, fds[0].fd))
@@ -621,6 +640,37 @@ void failed_client_setup(SetupFailure failure) {
     close_from_server(server, client);
 }
 
+void accept_recovery(int accept_error, int poll_error = 0) {
+    auto listener = acquire(Listener::listen());
+    const auto port = listener.port();
+    AcceptFault fault{client_fd, accept_error, poll_error}; // Last socket created by listen.
+    const auto deadline = limit();
+    auto client = acquire(Socket::connect(port, deadline));
+    const Bytes request{std::byte{}, std::byte{0xff}, std::byte{'A'}};
+    check(matches(client.send_all(request, deadline), request.size()), "queue request before accept");
+    const auto before = live;
+
+    accept_fault = &fault;
+    auto result = listener.accept(deadline);
+    accept_fault = nullptr;
+    check(!fault.accept_error && !fault.poll_error, "accept fault exercised");
+    check(listener.port() == port && live.contains(fault.listener), "accept retained original listener");
+
+    const int error = poll_error ? poll_error : accept_error;
+    if (error != EINTR) {
+        check(result.status == Status::error && result.error == std::error_code(error, std::generic_category())
+              && !result.owner.is_open() && live == before, "accept error preserved both owners");
+        result = listener.accept(deadline);
+    }
+    auto server = acquire(std::move(result), "accept queued client after fault");
+    check(live.size() == before.size() + 1, "one new accepted socket");
+    Bytes received(request.size());
+    check(matches(server.receive_exact(received, deadline), request.size()) && received == request,
+          "queued binary request survived accept fault");
+    exchange_bytes(server, client, request, "reply after accept fault");
+    close_from_server(server, client);
+}
+
 void restart_listener() {
     auto original = acquire(Listener::listen());
     const int port = original.port();
@@ -810,6 +860,17 @@ int main(int argc, char** argv) {
             }
         }
         std::cout << "PASS 100 rounds of client recovery after connect, poll, query and SO_ERROR failures\n";
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--accept") {
+        for (int iteration = 0; iteration < 100; ++iteration) {
+            accept_recovery(EMFILE);
+            accept_recovery(EINTR);
+            accept_recovery(EAGAIN, ENOMEM);
+            accept_recovery(EAGAIN, EINTR);
+            check(live.empty() && fd_count() == before, "no descriptor growth after accept recovery");
+        }
+        std::cout << "PASS 100 rounds of queued client recovery after accept and poll errors and interrupts\n";
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--waits") {
