@@ -17,6 +17,9 @@ set_tests_properties(native_loopback_connect PROPERTIES TIMEOUT 30 LABELS native
 add_test(NAME native_loopback_accept COMMAND loopback_contract --accept)
 set_tests_properties(native_loopback_accept PROPERTIES TIMEOUT 30 LABELS native-loopback)
 
+add_test(NAME native_loopback_reset COMMAND loopback_contract --reset)
+set_tests_properties(native_loopback_reset PROPERTIES TIMEOUT 30 LABELS native-loopback)
+
 add_test(NAME native_loopback_waits COMMAND loopback_contract --waits)
 set_tests_properties(native_loopback_waits PROPERTIES TIMEOUT 30 LABELS native-loopback)
 

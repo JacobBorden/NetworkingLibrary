@@ -488,6 +488,43 @@ auto blocked_operation(short events, Status expected, const char* name, Operatio
     return result;
 }
 
+// Reset only after the reader has drained the prefix and waited for more.
+// The test thread owns all closes, and each socket has just one caller.
+void reset_after_progress(bool client_sends) {
+    Pair p;
+    auto& sender = client_sends ? p.client : p.server;
+    auto& receiver = client_sends ? p.server : p.client;
+    const int sender_fd = client_sends ? client_fd : accepted_fd;
+    const int receiver_fd = client_sends ? accepted_fd : client_fd;
+    const linger reset{1, 0};
+    check(::setsockopt(sender_fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0,
+          "configure abortive close");
+
+    const Bytes prefix{std::byte{}, std::byte{0xff}, std::byte{'A'}};
+    const auto deadline = limit();
+    check(matches(sender.send_all(prefix, deadline), prefix.size()), "send prefix before reset");
+    Bytes buffer(prefix.size() + 1, std::byte{42});
+    Transfer read;
+    WaitProbe wait{POLLIN};
+    std::jthread reader([&] {
+        probe = &wait;
+        read = receiver.receive_exact(buffer, deadline);
+        probe = nullptr;
+    });
+    const bool blocked = wait.blocked.try_acquire_until(deadline);
+    sender.close();
+    reader.join();
+
+    check(blocked, "receive waited for suffix before reset");
+    check(read.status == Status::error && read.error == std::error_code(ECONNRESET, std::generic_category()),
+          "partial receive reports peer reset");
+    check(read.bytes == prefix.size() && std::equal(prefix.begin(), prefix.end(), buffer.begin())
+          && buffer.back() == std::byte{42}, "reset preserves count, binary prefix and untouched suffix");
+    check(receiver.is_open() && live.contains(receiver_fd), "reset retains receiving owner");
+    check(matches(receiver.send_all(prefix, deadline), 0, Status::error, EPIPE),
+          "send after partial receive reset returns broken pipe");
+}
+
 void blocked_setup(Status expected) {
     auto listener = acquire(Listener::listen());
     const int fd = client_fd; // Last socket created by Listener::listen.
@@ -871,6 +908,16 @@ int main(int argc, char** argv) {
             check(live.empty() && fd_count() == before, "no descriptor growth after accept recovery");
         }
         std::cout << "PASS 100 rounds of queued client recovery after accept and poll errors and interrupts\n";
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--reset") {
+        for (int iteration = 0; iteration < 100; ++iteration) {
+            for (bool client_sends : {false, true}) {
+                reset_after_progress(client_sends);
+                check(live.empty() && fd_count() == before, "no descriptor growth after reset");
+            }
+        }
+        std::cout << "PASS 100 rounds of real resets after partial receives in both directions\n";
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--waits") {

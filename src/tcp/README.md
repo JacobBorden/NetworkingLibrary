@@ -135,6 +135,16 @@ The caller retries on the same listener with the original deadline. All four
 cases require the queued bytes, a binary reply and EOF. The test checks for
 descriptor growth after each of 100 rounds under a 30-second watchdog.
 
+Run `ctest --test-dir build -R native_loopback_reset --no-tests=error -V`
+to check a real Linux TCP reset after a partial receive. The sender queues
+`00 ff 41` and waits for the reader to observe an idle read poll while
+requesting four bytes. The sender then closes with zero-time SO_LINGER.
+`receive_exact` must report three bytes and ECONNRESET, preserve the prefix
+and leave the fourth byte untouched. The receiver still owns its socket.
+A subsequent send must return EPIPE with zero bytes. The test runs 100 times
+in each direction under a 30-second watchdog and checks descriptor cleanup
+after every connection.
+
 Run `ctest --test-dir build -R native_loopback_waits --no-tests=error -V` for
 ten rounds of in-flight cancellation and timeout on accept, connect, receive
 and send. A full Linux accept queue keeps connect pending. A peer that stops
