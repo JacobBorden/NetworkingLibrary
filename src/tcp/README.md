@@ -145,6 +145,16 @@ A subsequent send must return EPIPE with zero bytes. The test runs 100 times
 in each direction under a 30-second watchdog and checks descriptor cleanup
 after every connection.
 
+Run `ctest --test-dir build -R native_loopback_send_reset --no-tests=error -V`
+to check the sender when a peer resets a stalled transfer. The peer reads
+257 bytes, checks their binary contents and closes with zero-time SO_LINGER
+once an idle write poll confirms backpressure. The byte count on ECONNRESET
+must equal the sum of positive Linux `send` results. These bytes entered the
+local socket buffer. Delivery to the peer is not guaranteed. The sender
+retains its socket and the next send must return zero bytes and EPIPE.
+The test checks descriptor cleanup after each of 100 resets per direction
+under a 30-second watchdog.
+
 Run `ctest --test-dir build -R native_loopback_waits --no-tests=error -V` for
 ten rounds of in-flight cancellation and timeout on accept, connect, receive
 and send. A full Linux accept queue keeps connect pending. A peer that stops

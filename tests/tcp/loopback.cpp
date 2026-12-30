@@ -167,6 +167,7 @@ struct Script {
     bool fail_after_write = false;
     int read_error = 0;
     int writes = 0;
+    size_t bytes_sent = 0;
     int reads = 0;
     std::stop_source* stop_after_read = nullptr;
 };
@@ -192,7 +193,10 @@ extern "C" ssize_t __wrap_send(int fd, const void* data, size_t n, int flags) {
         }
         n = std::min<size_t>(2, n);
     }
-    return __real_send(fd, data, n, flags);
+    const auto count = __real_send(fd, data, n, flags);
+    if (count > 0)
+        script.bytes_sent += static_cast<size_t>(count);
+    return count;
 }
 
 extern "C" ssize_t __wrap_recv(int fd, void* data, size_t n, int flags) {
@@ -546,10 +550,51 @@ void blocked_setup(Status expected) {
     exchange_bytes(queued, peer, {std::byte{42}}, "queued connection survives");
 }
 
-void limit_buffers(int cap) {
-    check(::setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &cap, sizeof(cap)) == 0
-          && ::setsockopt(accepted_fd, SOL_SOCKET, SO_RCVBUF, &cap, sizeof(cap)) == 0,
+void limit_buffers(int cap, int sender = client_fd, int receiver = accepted_fd) {
+    check(::setsockopt(sender, SOL_SOCKET, SO_SNDBUF, &cap, sizeof(cap)) == 0
+          && ::setsockopt(receiver, SOL_SOCKET, SO_RCVBUF, &cap, sizeof(cap)) == 0,
           "limit buffers for backpressure");
+}
+
+// After a reset the peer may never see bytes queued locally. Sum positive
+// send results independently of the prefix the peer actually reads.
+void reset_during_send(bool client_sends) {
+    Pair p;
+    auto& sender = client_sends ? p.client : p.server;
+    auto& receiver = client_sends ? p.server : p.client;
+    const int sender_fd = client_sends ? client_fd : accepted_fd;
+    const int receiver_fd = client_sends ? accepted_fd : client_fd;
+    limit_buffers(32 * 1024, sender_fd, receiver_fd);
+    const linger reset{1, 0};
+    check(::setsockopt(receiver_fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0,
+          "configure receiver reset");
+
+    const auto& data = large_payload();
+    const auto deadline = limit();
+    Transfer sent;
+    size_t committed = 0;
+    WaitProbe wait{POLLOUT};
+    std::jthread writer([&] {
+        probe = &wait;
+        sent = sender.send_all(data, deadline);
+        committed = script.bytes_sent;
+        probe = nullptr;
+    });
+    Bytes prefix(257);
+    check(matches(receiver.receive_exact(prefix, deadline), prefix.size())
+          && std::equal(prefix.begin(), prefix.end(), data.begin()), "binary prefix before send reset");
+    const bool blocked = wait.blocked.try_acquire_until(deadline);
+    receiver.close();
+    writer.join();
+
+    check(blocked, "send waited for write readiness before reset");
+    check(sent.status == Status::error && sent.error == std::error_code(ECONNRESET, std::generic_category()),
+          "partial send reports peer reset");
+    check(committed >= prefix.size() && committed < data.size() && sent.bytes == committed,
+          "reset preserves exact count of bytes accepted by send");
+    check(sender.is_open() && live.contains(sender_fd), "reset retains sending owner");
+    check(matches(sender.send_all(prefix, deadline), 0, Status::error, EPIPE),
+          "send after partial send reset returns broken pipe");
 }
 
 void blocked_transfers(Status expected) {
@@ -918,6 +963,16 @@ int main(int argc, char** argv) {
             }
         }
         std::cout << "PASS 100 rounds of real resets after partial receives in both directions\n";
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--send-reset") {
+        for (int iteration = 0; iteration < 100; ++iteration) {
+            for (bool client_sends : {false, true}) {
+                reset_during_send(client_sends);
+                check(live.empty() && fd_count() == before, "no descriptor growth after send reset");
+            }
+        }
+        std::cout << "PASS 100 rounds of real resets after partial sends in both directions\n";
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--waits") {
