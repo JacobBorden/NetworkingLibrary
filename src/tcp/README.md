@@ -135,6 +135,17 @@ The caller retries on the same listener with the original deadline. All four
 cases require the queued bytes, a binary reply and EOF. The test checks for
 descriptor growth after each of 100 rounds under a 30-second watchdog.
 
+Run `ctest --test-dir build -R native_loopback_half_close --no-tests=error -V`
+to check that EOF ends only the incoming stream. The fixture sends 1,024
+bytes covering all byte values and calls Linux `shutdown(SHUT_WR)` on the
+sending descriptor. This simulates a peer half-close without exposing a
+native handle in the API. A 1,025-byte `receive_exact` returns the full
+prefix and EOF, leaving the last byte untouched. Further reads return EOF.
+Another send on the shut-down side returns zero bytes and EPIPE. The other
+side can still send a binary reply, which must arrive intact before EOF.
+Each exchange uses one three-second I/O deadline. The test checks cleanup
+after 100 connections per direction under a 30-second watchdog.
+
 Run `ctest --test-dir build -R native_loopback_reset --no-tests=error -V`
 to check a real Linux TCP reset after a partial receive. The sender queues
 `00 ff 41` and waits for the reader to observe an idle read poll while

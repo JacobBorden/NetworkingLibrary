@@ -492,6 +492,44 @@ auto blocked_operation(short events, Status expected, const char* name, Operatio
     return result;
 }
 
+// Only the fixture uses the observed descriptor to emulate a peer sending FIN.
+// Both directions transfer data through the public socket API.
+void peer_half_close(bool client_sends) {
+    Pair p;
+    auto& sender = client_sends ? p.client : p.server;
+    auto& receiver = client_sends ? p.server : p.client;
+    const int sender_fd = client_sends ? client_fd : accepted_fd;
+    const auto deadline = limit();
+    Bytes request(1024);
+    for (size_t i = 0; i < request.size(); ++i)
+        request[i] = static_cast<std::byte>(i % 256);
+
+    check(matches(sender.send_all(request, deadline), request.size()), "binary request before FIN");
+    check(::shutdown(sender_fd, SHUT_WR) == 0, "half-close sending side");
+    Bytes buffer(request.size() + 1, std::byte{42});
+    check(matches(receiver.receive_exact(buffer, deadline), request.size(), Status::eof),
+          "FIN reports partial count and EOF");
+    check(std::equal(request.begin(), request.end(), buffer.begin()) && buffer.back() == std::byte{42},
+          "FIN preserves binary prefix and untouched suffix");
+
+    std::array guard{std::byte{42}};
+    check(matches(receiver.receive_some(guard, deadline), 0, Status::eof) && guard.front() == std::byte{42},
+          "persistent EOF leaves storage untouched");
+    check(sender.is_open() && receiver.is_open() && live.contains(client_fd) && live.contains(accepted_fd),
+          "half-close retains both owners");
+    check(matches(sender.send_all(request, deadline), 0, Status::error, EPIPE),
+          "write after local SHUT_WR returns broken pipe");
+
+    const Bytes reply(request.rbegin(), request.rend());
+    check(matches(receiver.send_all(reply, deadline), reply.size()), "send reply after EOF");
+    receiver.close();
+    Bytes received(reply.size());
+    check(matches(sender.receive_exact(received, deadline), reply.size()) && received == reply,
+          "complete binary reply before reverse EOF");
+    check(matches(sender.receive_some(guard, deadline), 0, Status::eof) && sender.is_open(),
+          "orderly reverse EOF retains sender");
+}
+
 // Reset only after the reader has drained the prefix and waited for more.
 // The test thread owns all closes, and each socket has just one caller.
 void reset_after_progress(bool client_sends) {
@@ -953,6 +991,16 @@ int main(int argc, char** argv) {
             check(live.empty() && fd_count() == before, "no descriptor growth after accept recovery");
         }
         std::cout << "PASS 100 rounds of queued client recovery after accept and poll errors and interrupts\n";
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--half-close") {
+        for (int iteration = 0; iteration < 100; ++iteration) {
+            for (bool client_sends : {false, true}) {
+                peer_half_close(client_sends);
+                check(live.empty() && fd_count() == before, "no descriptor growth after half-close");
+            }
+        }
+        std::cout << "PASS 100 rounds of binary replies after peer half-close in both directions\n";
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--reset") {
