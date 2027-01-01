@@ -423,6 +423,7 @@ void connection_contract() {
 struct WaitProbe {
     short events;
     bool idle = false;
+    std::stop_source* stop_on_readable = nullptr;
     std::binary_semaphore blocked{0};
 };
 thread_local WaitProbe* probe = nullptr;
@@ -449,6 +450,9 @@ extern "C" int __wrap_ppoll(pollfd* fds, nfds_t count, const timespec* timeout, 
         if (fail_setup(SetupStep::poll, fds[0].fd))
             return -1;
     }
+    // Deliver stop between a real readable wake and the library's next attempt.
+    if (probe && probe->stop_on_readable && probe->idle && result > 0 && (fds[0].revents & POLLIN))
+        probe->stop_on_readable->request_stop();
     if (probe && !probe->idle && result == 0) {
         probe->idle = true;
         probe->blocked.release();
@@ -490,6 +494,43 @@ auto blocked_operation(short events, Status expected, const char* name, Operatio
         check(false, name);
     }
     return result;
+}
+
+void cancel_on_readable(bool client_sends) {
+    Pair p;
+    auto& sender = client_sends ? p.client : p.server;
+    auto& receiver = client_sends ? p.server : p.client;
+    const int receiver_fd = client_sends ? accepted_fd : client_fd;
+    const auto deadline = limit();
+    const Bytes payload{std::byte{}, std::byte{0xff}, std::byte{'A'},
+                        std::byte{'B'}, std::byte{}, std::byte{0xfe}};
+    const auto prefix = std::span(payload).first(3);
+    const auto suffix = std::span(payload).subspan(prefix.size());
+    check(matches(sender.send_all(prefix, deadline), prefix.size()), "send prefix before cancellation");
+
+    std::stop_source stop;
+    WaitProbe wait{.events = POLLIN, .stop_on_readable = &stop};
+    Bytes buffer(payload.size(), std::byte{42});
+    Transfer read;
+    std::jthread reader([&] {
+        probe = &wait;
+        read = receiver.receive_exact(buffer, deadline, stop.get_token());
+        probe = nullptr;
+    });
+    check(wait.blocked.try_acquire_until(deadline), "reader waited for missing suffix");
+    check(matches(sender.send_all(suffix, deadline), suffix.size()), "make suffix readable");
+    reader.join();
+
+    check(stop.stop_requested() && matches(read, prefix.size(), Status::cancelled),
+          "stop on readability preserves partial count before retry");
+    check(std::equal(prefix.begin(), prefix.end(), buffer.begin()) &&
+          std::all_of(buffer.begin() + read.bytes, buffer.end(), [](auto b) { return b == std::byte{42}; }),
+          "cancelled read leaves suffix untouched");
+    check(receiver.is_open() && live.contains(receiver_fd), "cancelled read retains socket");
+    sender.close();
+    check(matches(receiver.receive_exact(std::span(buffer).subspan(read.bytes), deadline), suffix.size())
+          && buffer == payload, "resume queued binary suffix exactly once");
+    check(matches(receiver.receive_some(buffer, deadline), 0, Status::eof), "EOF after resumed suffix");
 }
 
 // Only the fixture uses the observed descriptor to emulate a peer sending FIN.
@@ -991,6 +1032,16 @@ int main(int argc, char** argv) {
             check(live.empty() && fd_count() == before, "no descriptor growth after accept recovery");
         }
         std::cout << "PASS 100 rounds of queued client recovery after accept and poll errors and interrupts\n";
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--readable-stop") {
+        for (int iteration = 0; iteration < 100; ++iteration) {
+            for (bool client_sends : {false, true}) {
+                cancel_on_readable(client_sends);
+                check(live.empty() && fd_count() == before, "no descriptor growth after readable stop");
+            }
+        }
+        std::cout << "PASS 100 rounds of cancellation on read readiness in both directions\n";
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--half-close") {

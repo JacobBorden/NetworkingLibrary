@@ -135,6 +135,16 @@ The caller retries on the same listener with the original deadline. All four
 cases require the queued bytes, a binary reply and EOF. The test checks for
 descriptor growth after each of 100 rounds under a 30-second watchdog.
 
+Run `ctest --test-dir build -R native_loopback_readable_stop --no-tests=error -V`
+to check cancellation between read readiness and the next receive attempt.
+After the reader consumes `00 ff 41` and an idle poll confirms it is waiting,
+the peer sends `42 00 fe`. A test wrapper requests stop when the real
+`ppoll` reports readable data. The six-byte `receive_exact` must return
+three bytes and `cancelled`, leaving the remaining storage untouched.
+A retry at the returned offset on the same socket must read the exact
+suffix followed by EOF. The test checks cleanup after each of 100 exchanges
+per direction under a 30-second watchdog.
+
 Run `ctest --test-dir build -R native_loopback_half_close --no-tests=error -V`
 to check that EOF ends only the incoming stream. The fixture sends 1,024
 bytes covering all byte values and calls Linux `shutdown(SHUT_WR)` on the
