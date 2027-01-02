@@ -1,66 +1,99 @@
 # Networking Library for C++
 
-This repository contains a C++ library for creating and managing a network server. The `Networking::Server` class provides a simple interface for creating a server socket, listening for client connections, sending and receiving data, and managing connected clients. The code uses platform-specific APIs and is compatible with Windows and Linux operating systems.
+The experimental `Networking::tcp` API transfers byte spans over IPv4 on
+127.0.0.1. It requires Linux, GCC or Clang with C++20 support, and CMake 3.20
+or newer. The legacy `CLIENT` and `SERVER` targets remain available. Their
+string-based calls cannot safely round-trip arbitrary binary payloads.
 
-## Features
-- Simple interface for creating and managing a network server
-- Support for sending and receiving data
-- Support for sending and receiving files
-- Support for managing connected clients
+## Send and receive binary data on loopback
 
-## Requirements
-- A C++11-compatible compiler
-- Windows: [Windows Sockets 2](https://en.wikipedia.org/wiki/Windows_Sockets)
-- Linux: [Berkeley sockets](https://en.wikipedia.org/wiki/Berkeley_sockets)
+Save the example as `main.cpp`. It opens an ephemeral loopback port, connects
+a client and sends `00 ff 41` in each direction. Both peers check the byte
+count and contents. Connect, accept and both transfers share one three-second
+deadline.
 
-## Usage
-
+<!-- loopback-example -->
 ```cpp
-// Include the server header file
-#include "server.h"
+#include <tcp/loopback.h>
 
-// Use the Networking namespace
-using namespace Networking;
+#include <array>
+#include <chrono>
+#include <cstdio>
 
-int main()
-{
+using namespace Networking::tcp;
 
-
-
-// This will open a server on port 8080 with IPv4
-Networking::Server server;
-
-// This will open a server on port 80 with IPv4
-Networking::Server server(80);
-
-// This will open a server on port 8080 with IPv6
-Networking::Server server(ServerType::IPv6);
-
-// This will open a server on port 80 with IPv6
-Networking::Server server(80, ServerType::IPv6);
-
-
-  // Initialize the server
-  if (server.ServerIsConnected())
-
-  {
-    std::cout << "Server initialized" << std::endl;
-  }
-
-  // Listen for incoming connections
-  while (true)
-  {
-    // Accept a client connection
-
-    ClientConnection client = server.Accept();
-
-
-    // Send a message to the client
-    char buffer[] = "Hello from the server!";
-    server.Send(buffer, client);
-  }
-
-  return 0;
+namespace {
+bool exchange_bytes(Socket& sender, Socket& receiver, Deadline deadline) {
+    constexpr std::array payload{std::byte{0}, std::byte{0xff}, std::byte{0x41}};
+    std::array<std::byte, payload.size()> buffer{};
+    const auto sent = sender.send_all(payload, deadline);
+    if (sent.status != Status::complete || sent.bytes != payload.size() || sent.error)
+        return false;
+    const auto received = receiver.receive_exact(buffer, deadline);
+    return received.status == Status::complete && received.bytes == payload.size()
+        && !received.error && buffer == payload;
 }
+} // namespace
 
+int main() {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    auto listener = Listener::listen();
+    if (listener.status != Status::complete) {
+        std::puts("listen failed");
+        return 1;
+    }
+    auto client = Socket::connect(listener.owner.port(), deadline);
+    if (client.status != Status::complete) {
+        std::puts("connect failed");
+        return 1;
+    }
+    auto peer = listener.owner.accept(deadline);
+    if (peer.status != Status::complete) {
+        std::puts("accept failed");
+        return 1;
+    }
+    if (!exchange_bytes(client.owner, peer.owner, deadline)
+        || !exchange_bytes(peer.owner, client.owner, deadline)) {
+        std::puts("binary exchange failed");
+        return 1;
+    }
+    std::puts("Loopback binary exchange passed");
+}
+```
 
+Success prints `Loopback binary exchange passed`. Each socket has one owner
+and closes when that owner leaves scope. This example stops on any incomplete
+transfer. To resume after a timeout or cancellation, use the returned byte
+count to skip the transferred prefix and supply a new deadline. Serialize
+operations on each owner, including close.
+
+## Build the example
+
+Put this `CMakeLists.txt` beside `main.cpp` in a separate directory. Set
+`NETWORKING_SOURCE` to the absolute path of a local checkout of this revision.
+The opt-in must come before the library is added. The target supplies the
+public include path and the C++20 requirement.
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(LoopbackExample LANGUAGES CXX)
+set(NETWORKINGLIBRARY_ENABLE_LOOPBACK ON)
+add_subdirectory("${NETWORKING_SOURCE}" networking)
+add_executable(example main.cpp)
+target_link_libraries(example PRIVATE NetworkingLibrary::loopback)
+```
+
+From the example directory, run
+
+```sh
+cmake -S . -B build -DNETWORKING_SOURCE=/absolute/path/to/NetworkingLibrary
+cmake --build build --target example
+./build/example
+```
+
+The library's `fetchcontent_enabled` and `installed_loopback` tests compile
+the C++ block above and run it against the source and relocated package.
+Both also run a separate test that checks all 256 byte values in each direction.
+See the [loopback contract](src/tcp/README.md) for FetchContent and install
+instructions, status codes, cancellation and restart behavior. This candidate
+does not provide remote listeners, IPv6, UDP, file helpers or Windows support.
