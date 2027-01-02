@@ -20,6 +20,9 @@ set_tests_properties(native_loopback_accept PROPERTIES TIMEOUT 30 LABELS native-
 add_test(NAME native_loopback_readable_stop COMMAND loopback_contract --readable-stop)
 set_tests_properties(native_loopback_readable_stop PROPERTIES TIMEOUT 30 LABELS native-loopback)
 
+add_test(NAME native_loopback_writable_stop COMMAND loopback_contract --writable-stop)
+set_tests_properties(native_loopback_writable_stop PROPERTIES TIMEOUT 90 LABELS native-loopback)
+
 add_test(NAME native_loopback_half_close COMMAND loopback_contract --half-close)
 set_tests_properties(native_loopback_half_close PROPERTIES TIMEOUT 30 LABELS native-loopback)
 

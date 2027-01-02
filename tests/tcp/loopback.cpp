@@ -423,7 +423,9 @@ void connection_contract() {
 struct WaitProbe {
     short events;
     bool idle = false;
-    std::stop_source* stop_on_readable = nullptr;
+    std::stop_source* stop_on_ready = nullptr;
+    Deadline requested{};
+    int writes_at_stop = 0;
     std::binary_semaphore blocked{0};
 };
 thread_local WaitProbe* probe = nullptr;
@@ -450,9 +452,13 @@ extern "C" int __wrap_ppoll(pollfd* fds, nfds_t count, const timespec* timeout, 
         if (fail_setup(SetupStep::poll, fds[0].fd))
             return -1;
     }
-    // Deliver stop between a real readable wake and the library's next attempt.
-    if (probe && probe->stop_on_readable && probe->idle && result > 0 && (fds[0].revents & POLLIN))
-        probe->stop_on_readable->request_stop();
+    // Observe the first real readiness wake after an idle poll, before any retry.
+    if (probe && probe->stop_on_ready && probe->idle && result > 0
+        && (fds[0].revents & probe->events) && !probe->stop_on_ready->stop_requested()) {
+        probe->writes_at_stop = script.writes;
+        probe->requested = Clock::now();
+        probe->stop_on_ready->request_stop();
+    }
     if (probe && !probe->idle && result == 0) {
         probe->idle = true;
         probe->blocked.release();
@@ -509,7 +515,7 @@ void cancel_on_readable(bool client_sends) {
     check(matches(sender.send_all(prefix, deadline), prefix.size()), "send prefix before cancellation");
 
     std::stop_source stop;
-    WaitProbe wait{.events = POLLIN, .stop_on_readable = &stop};
+    WaitProbe wait{.events = POLLIN, .stop_on_ready = &stop};
     Bytes buffer(payload.size(), std::byte{42});
     Transfer read;
     std::jthread reader([&] {
@@ -633,6 +639,44 @@ void limit_buffers(int cap, int sender = client_fd, int receiver = accepted_fd) 
     check(::setsockopt(sender, SOL_SOCKET, SO_SNDBUF, &cap, sizeof(cap)) == 0
           && ::setsockopt(receiver, SOL_SOCKET, SO_RCVBUF, &cap, sizeof(cap)) == 0,
           "limit buffers for backpressure");
+}
+
+void cancel_on_writable(bool client_sends) {
+    Pair p;
+    auto& sender = client_sends ? p.client : p.server;
+    auto& receiver = client_sends ? p.server : p.client;
+    const int sender_fd = client_sends ? client_fd : accepted_fd;
+    limit_buffers(128 * 1024, sender_fd, client_sends ? accepted_fd : client_fd);
+
+    const auto data = std::span(large_payload());
+    Bytes received(data.size() + 1);
+    std::stop_source stop;
+    WaitProbe wait{.events = POLLOUT, .stop_on_ready = &stop};
+    const auto deadline = limit();
+    std::jthread reader([&] {
+        check(wait.blocked.try_acquire_until(deadline), "writer waited for buffer space");
+        check(matches(receiver.receive_exact(received, deadline), data.size(), Status::eof),
+              "EOF exactly after resumed send");
+    });
+
+    script = {};
+    probe = &wait;
+    const auto sent = sender.send_all(data, deadline, stop.get_token());
+    const auto finished = Clock::now();
+    probe = nullptr;
+    check(stop.stop_requested() && finished - wait.requested <= 100ms,
+          "bounded cancellation on write readiness");
+    check(script.writes == wait.writes_at_stop, "no send attempt after writable stop");
+    check(script.bytes_sent > 0 && script.bytes_sent < data.size()
+          && matches(sent, script.bytes_sent, Status::cancelled),
+          "writable stop preserves exact count accepted by send");
+    check(sender.is_open() && live.contains(sender_fd), "cancelled send retains socket");
+
+    const auto rest = data.subspan(sent.bytes);
+    check(matches(sender.send_all(rest, deadline), rest.size()), "resume at cancelled send offset");
+    sender.close();
+    reader.join();
+    check(std::equal(data.begin(), data.end(), received.begin()), "resumed writable bytes match");
 }
 
 // After a reset the peer may never see bytes queued locally. Sum positive
@@ -1042,6 +1086,16 @@ int main(int argc, char** argv) {
             }
         }
         std::cout << "PASS 100 rounds of cancellation on read readiness in both directions\n";
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--writable-stop") {
+        for (int iteration = 0; iteration < 100; ++iteration) {
+            for (bool client_sends : {false, true}) {
+                cancel_on_writable(client_sends);
+                check(live.empty() && fd_count() == before, "no descriptor growth after writable stop");
+            }
+        }
+        std::cout << "PASS 100 rounds of cancellation on write readiness in both directions\n";
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--half-close") {

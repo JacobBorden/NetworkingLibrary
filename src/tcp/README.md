@@ -145,6 +145,17 @@ A retry at the returned offset on the same socket must read the exact
 suffix followed by EOF. The test checks cleanup after each of 100 exchanges
 per direction under a 30-second watchdog.
 
+Run `ctest --test-dir build -R native_loopback_writable_stop --no-tests=error -V`
+to check cancellation when a stalled socket becomes writable. The reader
+waits for an idle write poll before draining the stream. On the next real
+POLLOUT wake the wrapper requests stop. Within 100 ms, `send_all` must return
+`cancelled` without another send attempt. Its count must match the bytes
+accepted locally. The sender retries only the remaining span on the same
+socket. The peer must receive exactly 4 MiB plus one byte of binary data
+followed by EOF. Each exchange shares one three-second I/O deadline.
+The test checks cleanup after 100 exchanges per direction under a 90-second
+watchdog.
+
 Run `ctest --test-dir build -R native_loopback_half_close --no-tests=error -V`
 to check that EOF ends only the incoming stream. The fixture sends 1,024
 bytes covering all byte values and calls Linux `shutdown(SHUT_WR)` on the
